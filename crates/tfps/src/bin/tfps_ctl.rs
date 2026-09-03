@@ -20,9 +20,9 @@ use std::process::ExitCode;
 use serde::Serialize;
 
 use tfps::ctl::{
-    action_doc, audit_maps, banned_docs, finite, log_docs, manual_attribution, manual_record,
-    map_addresses, now, record_manual, stats_docs, status_docs, unban_docs, ActionDoc, Ctx,
-    UnbanOutcome, UnbanTarget,
+    action_doc, audit_maps, banned_docs, dropped_docs, finite, log_docs, manual_attribution,
+    manual_record, map_addresses, now, record_manual, stats_docs, status_docs, unban_docs,
+    ActionDoc, Ctx, UnbanOutcome, UnbanTarget,
 };
 use tfps::say;
 use tfps::store::{BlockRow, SourceFilter, Store};
@@ -46,6 +46,7 @@ USAGE: tfps_ctl <command> [options]
   peers                        sources by country breadth, when last heard
   countries <peer>             the countries a source has been seen to call
   log [--limit N] [--ip IP]    the block audit log, newest first
+  dropped [--limit N] [--ip IP] what blocked sources kept sending, and why they were blocked
   forget <peer> [--a NUMBER]   erase learned state (requires tfps stopped)
 
 MANUAL ACTIONS (ban, unban):
@@ -237,6 +238,7 @@ fn main() -> ExitCode {
         "peers" => peers(&args),
         "countries" => countries(&args),
         "log" => log(&args),
+        "dropped" => dropped(&args),
         "forget" => forget(&args),
         "serve" => serve(&args),
         other => Err(format!("unknown command: {other}")),
@@ -312,6 +314,18 @@ fn stats(args: &Args) -> Result<(), String> {
                 c.dropped
             );
             say!("  blocks expired    : {}", c.expired);
+            // The sample the daemon saw of those drops. A non-zero `lost` means the
+            // ring buffer overflowed and the sample is thinner than the policy says.
+            say!(
+                "  drops reported    : {} events to userspace, {} lost{}",
+                c.reported,
+                c.lost,
+                if c.lost > 0 {
+                    " — the daemon is not draining fast enough"
+                } else {
+                    ""
+                }
+            );
         }
         Err(e) => say!("KERNEL  (live)\n  unavailable — {e}"),
     }
@@ -407,6 +421,25 @@ fn stats(args: &Args) -> Result<(), String> {
         let total: u32 = rows.iter().map(|(_, n)| n).sum();
         let detail: Vec<String> = rows.iter().map(|(r, n)| format!("{r}:{n}")).collect();
         say!("  {label:<16} {total:>10}  {}", detail.join(" "));
+    }
+
+    // What the blocked sources did next. A few here; `dropped` has the rest. A database
+    // last written by a daemon older than the drop log has no table to read, and says so.
+    match s.dropped(tfps::ctl::STILL_SENDING, None) {
+        Ok(rows) if rows.is_empty() => {}
+        Ok(rows) => {
+            say!("\nSTILL SENDING  (blocked sources seen dropping, as of the last checkpoint)");
+            for r in &rows {
+                say!(
+                    "  {:<16} {:>10}  {} ago  {}",
+                    r.ip,
+                    r.drops,
+                    ago(now.saturating_sub(r.last_ts)),
+                    r.last_line
+                );
+            }
+        }
+        Err(e) => say!("\nSTILL SENDING\n  unavailable — {e}"),
     }
     Ok(())
 }
@@ -535,6 +568,61 @@ fn banned(args: &Args) -> Result<(), String> {
         } else {
             String::new()
         }
+    );
+    Ok(())
+}
+
+/// What blocked sources kept sending, from the table the daemon flushes at checkpoint.
+///
+/// The counts are the kernel's and exact; the request line is from the latest sampled
+/// event. The "why" is the same attribution `banned` gives, so the two commands never
+/// disagree about an address.
+fn dropped(args: &Args) -> Result<(), String> {
+    let rows = dropped_docs(&args.ctx(), args.limit, args.ip.as_deref())?;
+    if args.json {
+        for d in rows {
+            say!("{}", tfps::json_line(&d)?);
+        }
+        return Ok(());
+    }
+    if rows.is_empty() {
+        say!(
+            "no dropped traffic recorded — the daemon writes this at checkpoint (every 5 \
+             minutes), and only its own XDP program reports drops"
+        );
+        return Ok(());
+    }
+    let now = now();
+    say!(
+        "{:<16} {:>9} {:>7} {:>7}  {:<24} LAST REQUEST",
+        "SOURCE",
+        "DROPPED",
+        "EVENTS",
+        "LAST",
+        "WHY BLOCKED"
+    );
+    for d in &rows {
+        let why = match (&d.reason, &d.detail, &d.source) {
+            (Some(r), Some(det), Some(src)) => format!("{r} ({det}) by {src}"),
+            (Some(r), Some(det), None) => format!("{r} ({det})"),
+            _ => "not in this audit log".to_string(),
+        };
+        say!(
+            "{:<16} {:>9} {:>7} {:>7}  {:<24} {}:{} {}",
+            d.ip,
+            d.drops,
+            d.events,
+            ago(now.saturating_sub(d.last_seen)),
+            why,
+            d.last_proto,
+            d.last_port,
+            d.last_line
+        );
+    }
+    say!(
+        "\n{} sources. DROPPED is the kernel's exact count; EVENTS is the sample it reported \
+         (the first few drops per source per second).",
+        rows.len()
     );
     Ok(())
 }
@@ -1996,7 +2084,7 @@ mod tests {
             .filter_map(|l| l.split_whitespace().next().map(str::to_string))
             .filter(|w| w.chars().all(|c| c.is_ascii_lowercase()))
             .collect();
-        assert_eq!(names.len(), 11, "expected 11 subcommands, got {names:?}");
+        assert_eq!(names.len(), 12, "expected 12 subcommands, got {names:?}");
 
         let src = include_str!("tfps_ctl.rs");
         for n in &names {
