@@ -15,6 +15,7 @@
 //! before a waiting outgoing one. A forwarded frame is queued on its way in before its
 //! copy is queued on the way out, so the egress filter always sees the original first.
 
+use std::collections::VecDeque;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::time::{Duration, Instant};
@@ -102,21 +103,29 @@ pub trait Tap {
     }
 }
 
-/// How many incoming frames may be handed out in a row before the outgoing tap gets a
-/// turn. Without a bound, a sustained flood of incoming traffic would keep the outgoing
+/// How many incoming frames may be handed out in a row before the outgoing tap is read
+/// again. Without a bound, a sustained flood of incoming traffic would keep the outgoing
 /// socket from ever being read, its buffer would overflow, and the answers a local
 /// softswitch sends (the 401s failed-auth blocking needs) would be lost under load.
 const BURST: usize = 64;
+
+/// How long an outgoing frame is held back for the incoming frames queued before it was
+/// read. A forwarded copy must not be counted before its original (`egress.rs`), but a
+/// backlog of incoming frames this old means the host is overloaded, and a late answer is
+/// worse than a possibly double-counted one. Well inside the 200 ms duplicate window.
+const HOLD_MAX: Duration = Duration::from_millis(100);
+
+/// Outgoing frames held at once. Past this the oldest goes out early.
+const HELD_MAX: usize = 4096;
 
 /// Hands out incoming and outgoing frames in an order the egress filter can rely on.
 pub struct Merge<I, O> {
     incoming: I,
     outgoing: Option<O>,
-    held: Option<Vec<u8>>,
+    held: VecDeque<(Instant, Vec<u8>)>,
     /// Incoming frames handed out in a row since the outgoing tap was last looked at.
     streak: usize,
-    /// Incoming frames handed out since the held frame was read.
-    since_held: usize,
+    hold_max: Duration,
 }
 
 impl<I: Tap, O: Tap> Merge<I, O> {
@@ -124,20 +133,37 @@ impl<I: Tap, O: Tap> Merge<I, O> {
         Self {
             incoming,
             outgoing,
-            held: None,
+            held: VecDeque::new(),
             streak: 0,
-            since_held: 0,
+            hold_max: HOLD_MAX,
         }
     }
 
-    /// Hands out the held outgoing frame.
+    #[cfg(test)]
+    fn with_hold_max(mut self, d: Duration) -> Self {
+        self.hold_max = d;
+        self
+    }
+
+    /// Hands out the oldest held outgoing frame.
     fn release_held(&mut self, buf: &mut [u8]) -> Option<(Direction, usize)> {
-        let held = self.held.take()?;
+        let (_, held) = self.held.pop_front()?;
         self.streak = 0;
-        self.since_held = 0;
         let n = held.len().min(buf.len());
         buf[..n].copy_from_slice(&held[..n]);
         Some((Direction::Outgoing, n))
+    }
+
+    /// Reads one outgoing frame into the held queue. `false` when none was waiting.
+    fn hold_one(&mut self, buf: &mut [u8]) -> io::Result<bool> {
+        let Some(out) = self.outgoing.as_mut() else {
+            return Ok(false);
+        };
+        let Some(n) = out.try_recv(buf)? else {
+            return Ok(false);
+        };
+        self.held.push_back((Instant::now(), buf[..n].to_vec()));
+        Ok(true)
     }
 
     /// Whether outgoing frames are being captured at all.
@@ -149,46 +175,39 @@ impl<I: Tap, O: Tap> Merge<I, O> {
     ///
     /// An outgoing frame is held until the incoming frames queued before it was read
     /// have gone out, so the egress filter sees an original before its forwarded copy.
-    /// That wait is bounded by [`BURST`]: under a flood, ordering gives way to not losing
-    /// the outgoing frames.
+    /// Under a flood that wait is bounded by [`HOLD_MAX`], and the outgoing tap is still
+    /// read every [`BURST`] incoming frames so its kernel buffer cannot overflow.
     pub fn poll(&mut self, buf: &mut [u8]) -> io::Result<Option<(Direction, usize)>> {
         loop {
-            if self.held.is_some() && self.since_held >= BURST {
+            let overdue = self
+                .held
+                .front()
+                .is_some_and(|(at, _)| at.elapsed() >= self.hold_max);
+            if overdue || self.held.len() >= HELD_MAX {
                 return Ok(self.release_held(buf));
             }
-            // A long run of incoming frames: look at the outgoing tap before going on.
-            if self.held.is_none() && self.streak >= BURST {
+            // A long run of incoming frames: drain the outgoing tap into the queue.
+            if self.streak >= BURST {
                 self.streak = 0;
-                if let Some(out) = self.outgoing.as_mut() {
-                    if let Some(n) = out.try_recv(buf)? {
-                        self.held = Some(buf[..n].to_vec());
-                        self.since_held = 0;
+                for _ in 0..BURST {
+                    if !self.hold_one(buf)? {
+                        break;
                     }
                 }
             }
             if let Some(n) = self.incoming.try_recv(buf)? {
                 self.streak += 1;
-                if self.held.is_some() {
-                    self.since_held += 1;
-                }
                 return Ok(Some((Direction::Incoming, n)));
             }
-            // The incoming queue is empty, so everything queued before the held frame
-            // was read has been handed out: it may go now.
-            if self.held.is_some() {
+            // The incoming queue is empty, so everything queued before the held frames
+            // were read has been handed out: they may go now.
+            if !self.held.is_empty() {
                 return Ok(self.release_held(buf));
             }
             self.streak = 0;
-            let Some(out) = self.outgoing.as_mut() else {
+            // Held, not returned: look at the incoming queue once more first.
+            if !self.hold_one(buf)? {
                 return Ok(None);
-            };
-            match out.try_recv(buf)? {
-                // Held, not returned: look at the incoming queue once more first.
-                Some(n) => {
-                    self.held = Some(buf[..n].to_vec());
-                    self.since_held = 0;
-                }
-                None => return Ok(None),
             }
         }
     }
@@ -554,12 +573,14 @@ mod tests {
 
     #[test]
     fn a_flood_of_incoming_frames_cannot_starve_the_outgoing_tap() {
-        let flood: Vec<Vec<u8>> = (0..1000).map(|_| b"in".to_vec()).collect();
+        let flood: Vec<Vec<u8>> = (0..5000).map(|_| b"in".to_vec()).collect();
         let refs: Vec<&[u8]> = flood.iter().map(|v| v.as_slice()).collect();
-        let mut m = Merge::new(Fake::new(&refs), Some(Fake::new(&[b"401"])));
+        let out = Fake::new(&[b"401"]);
+        let outq = out.q.clone();
+        let mut m = Merge::new(Fake::new(&refs), Some(out)).with_hold_max(Duration::ZERO);
         let mut buf = [0u8; 8];
         let mut at = None;
-        for i in 0..1000 {
+        for i in 0..5000 {
             let (d, _) = m.poll(&mut buf).expect("poll").expect("frame");
             if d == Out {
                 at = Some(i);
@@ -568,6 +589,35 @@ mod tests {
         }
         let at = at.expect("the outgoing frame must come out during the flood");
         assert!(at <= 2 * BURST + 1, "came out at frame {at}");
+        assert!(outq.borrow().is_empty(), "the outgoing tap was read");
+    }
+
+    #[test]
+    fn under_a_flood_the_outgoing_tap_is_still_read_so_its_buffer_cannot_overflow() {
+        let flood: Vec<Vec<u8>> = (0..1000).map(|_| b"in".to_vec()).collect();
+        let refs: Vec<&[u8]> = flood.iter().map(|v| v.as_slice()).collect();
+        let out_frames: Vec<Vec<u8>> = (0..10).map(|_| b"401".to_vec()).collect();
+        let orefs: Vec<&[u8]> = out_frames.iter().map(|v| v.as_slice()).collect();
+        let out = Fake::new(&orefs);
+        let outq = out.q.clone();
+        // Held for a long time: ordering is kept, yet the kernel side is emptied.
+        let mut m = Merge::new(Fake::new(&refs), Some(out)).with_hold_max(Duration::from_secs(60));
+        let mut buf = [0u8; 8];
+        for _ in 0..200 {
+            let _ = m.poll(&mut buf).expect("poll");
+        }
+        assert!(outq.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_original_is_delivered_before_its_copy_while_the_backlog_is_young() {
+        let incoming = Fake::new(&[b"a", b"b", b"c"]);
+        let mut outgoing = Fake::new(&[b"copy"]);
+        outgoing.on_read = Some((incoming.q.clone(), b"orig".to_vec()));
+        let mut m = Merge::new(incoming, Some(outgoing));
+        let got = drain(&mut m);
+        let pos = |x: &[u8]| got.iter().position(|(_, p)| p == x).expect("present");
+        assert!(pos(b"orig") < pos(b"copy"));
     }
 
     #[test]
