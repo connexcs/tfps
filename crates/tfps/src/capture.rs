@@ -16,8 +16,11 @@
 //! copy is queued on the way out, so the egress filter always sees the original first.
 
 use std::io::{self, Read};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags};
+use rustix::time::Timespec;
 use socket2::{Domain, Protocol, SockFilter, Socket, Type};
 
 /// `AF_PACKET` on Linux; `socket2` has no constant for it.
@@ -91,13 +94,29 @@ pub enum Direction {
 pub trait Tap {
     /// `Ok(None)` when nothing is waiting.
     fn try_recv(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>>;
+
+    /// The descriptor to wait on for readiness, when the tap has one. A tap without one
+    /// is waited on by short sleeps instead.
+    fn fd(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
 }
+
+/// How many incoming frames may be handed out in a row before the outgoing tap gets a
+/// turn. Without a bound, a sustained flood of incoming traffic would keep the outgoing
+/// socket from ever being read, its buffer would overflow, and the answers a local
+/// softswitch sends (the 401s failed-auth blocking needs) would be lost under load.
+const BURST: usize = 64;
 
 /// Hands out incoming and outgoing frames in an order the egress filter can rely on.
 pub struct Merge<I, O> {
     incoming: I,
     outgoing: Option<O>,
     held: Option<Vec<u8>>,
+    /// Incoming frames handed out in a row since the outgoing tap was last looked at.
+    streak: usize,
+    /// Incoming frames handed out since the held frame was read.
+    since_held: usize,
 }
 
 impl<I: Tap, O: Tap> Merge<I, O> {
@@ -106,7 +125,19 @@ impl<I: Tap, O: Tap> Merge<I, O> {
             incoming,
             outgoing,
             held: None,
+            streak: 0,
+            since_held: 0,
         }
+    }
+
+    /// Hands out the held outgoing frame.
+    fn release_held(&mut self, buf: &mut [u8]) -> Option<(Direction, usize)> {
+        let held = self.held.take()?;
+        self.streak = 0;
+        self.since_held = 0;
+        let n = held.len().min(buf.len());
+        buf[..n].copy_from_slice(&held[..n]);
+        Some((Direction::Outgoing, n))
     }
 
     /// Whether outgoing frames are being captured at all.
@@ -115,24 +146,48 @@ impl<I: Tap, O: Tap> Merge<I, O> {
     }
 
     /// The next frame, or `None` when both sources are empty.
+    ///
+    /// An outgoing frame is held until the incoming frames queued before it was read
+    /// have gone out, so the egress filter sees an original before its forwarded copy.
+    /// That wait is bounded by [`BURST`]: under a flood, ordering gives way to not losing
+    /// the outgoing frames.
     pub fn poll(&mut self, buf: &mut [u8]) -> io::Result<Option<(Direction, usize)>> {
         loop {
+            if self.held.is_some() && self.since_held >= BURST {
+                return Ok(self.release_held(buf));
+            }
+            // A long run of incoming frames: look at the outgoing tap before going on.
+            if self.held.is_none() && self.streak >= BURST {
+                self.streak = 0;
+                if let Some(out) = self.outgoing.as_mut() {
+                    if let Some(n) = out.try_recv(buf)? {
+                        self.held = Some(buf[..n].to_vec());
+                        self.since_held = 0;
+                    }
+                }
+            }
             if let Some(n) = self.incoming.try_recv(buf)? {
+                self.streak += 1;
+                if self.held.is_some() {
+                    self.since_held += 1;
+                }
                 return Ok(Some((Direction::Incoming, n)));
             }
             // The incoming queue is empty, so everything queued before the held frame
             // was read has been handed out: it may go now.
-            if let Some(held) = self.held.take() {
-                let n = held.len().min(buf.len());
-                buf[..n].copy_from_slice(&held[..n]);
-                return Ok(Some((Direction::Outgoing, n)));
+            if self.held.is_some() {
+                return Ok(self.release_held(buf));
             }
+            self.streak = 0;
             let Some(out) = self.outgoing.as_mut() else {
                 return Ok(None);
             };
             match out.try_recv(buf)? {
                 // Held, not returned: look at the incoming queue once more first.
-                Some(n) => self.held = Some(buf[..n].to_vec()),
+                Some(n) => {
+                    self.held = Some(buf[..n].to_vec());
+                    self.since_held = 0;
+                }
                 None => return Ok(None),
             }
         }
@@ -153,12 +208,37 @@ impl<I: Tap, O: Tap> Merge<I, O> {
             if now >= deadline {
                 return Ok(None);
             }
-            std::thread::sleep(IDLE_STEP.min(deadline - now));
+            self.wait(deadline - now)?;
+        }
+    }
+
+    /// Blocks until a tap is readable or `left` has passed, without spinning.
+    fn wait(&self, left: Duration) -> io::Result<()> {
+        let in_fd = self.incoming.fd();
+        let out_fd = self.outgoing.as_ref().map(|o| o.fd());
+        let have_all = in_fd.is_some() && out_fd.as_ref().is_none_or(|f| f.is_some());
+        let (Some(in_fd), true) = (in_fd, have_all) else {
+            std::thread::sleep(IDLE_STEP.min(left));
+            return Ok(());
+        };
+        let mut fds = vec![PollFd::new(&in_fd, PollFlags::IN)];
+        if let Some(Some(fd)) = out_fd.as_ref() {
+            fds.push(PollFd::new(fd, PollFlags::IN));
+        }
+        let timeout = Timespec {
+            tv_sec: left.as_secs() as _,
+            tv_nsec: left.subsec_nanos() as _,
+        };
+        match rustix::event::poll(&mut fds, Some(&timeout)) {
+            Ok(_) => Ok(()),
+            // A signal is not an error: the caller re-checks its deadline.
+            Err(rustix::io::Errno::INTR) => Ok(()),
+            Err(e) => Err(io::Error::from(e)),
         }
     }
 }
 
-/// How long an idle capture sleeps between looks. Short against any SIP timer.
+/// How long a tap without a descriptor sleeps between looks. Short against any SIP timer.
 const IDLE_STEP: Duration = Duration::from_millis(2);
 
 /// A packet socket read without blocking.
@@ -174,6 +254,10 @@ impl Tap for SocketTap {
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    fn fd(&self) -> Option<BorrowedFd<'_>> {
+        Some(self.0.as_fd())
     }
 }
 
@@ -466,5 +550,33 @@ mod tests {
             .recv_timeout(&mut [0u8; 8], Duration::from_secs(5))
             .expect("recv");
         assert_eq!(got, Some((In, 1)));
+    }
+
+    #[test]
+    fn a_flood_of_incoming_frames_cannot_starve_the_outgoing_tap() {
+        let flood: Vec<Vec<u8>> = (0..1000).map(|_| b"in".to_vec()).collect();
+        let refs: Vec<&[u8]> = flood.iter().map(|v| v.as_slice()).collect();
+        let mut m = Merge::new(Fake::new(&refs), Some(Fake::new(&[b"401"])));
+        let mut buf = [0u8; 8];
+        let mut at = None;
+        for i in 0..1000 {
+            let (d, _) = m.poll(&mut buf).expect("poll").expect("frame");
+            if d == Out {
+                at = Some(i);
+                break;
+            }
+        }
+        let at = at.expect("the outgoing frame must come out during the flood");
+        assert!(at <= 2 * BURST + 1, "came out at frame {at}");
+    }
+
+    #[test]
+    fn every_frame_is_delivered_exactly_once_across_a_flood() {
+        let flood: Vec<Vec<u8>> = (0..300).map(|_| b"in".to_vec()).collect();
+        let refs: Vec<&[u8]> = flood.iter().map(|v| v.as_slice()).collect();
+        let mut m = Merge::new(Fake::new(&refs), Some(Fake::new(&[b"a", b"b", b"c"])));
+        let got = drain(&mut m);
+        assert_eq!(got.iter().filter(|(d, _)| *d == In).count(), 300);
+        assert_eq!(got.iter().filter(|(d, _)| *d == Out).count(), 3);
     }
 }
