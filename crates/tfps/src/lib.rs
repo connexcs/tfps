@@ -14,6 +14,7 @@ pub mod config;
 pub mod ctl;
 pub mod guard;
 pub mod hep;
+pub mod hep_forward;
 pub mod hooks;
 pub mod manual_log;
 pub mod state;
