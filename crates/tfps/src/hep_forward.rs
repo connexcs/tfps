@@ -116,18 +116,18 @@ pub struct Auth {
     pub mode: AuthMode,
 }
 
-/// Reads the shared secret from a file, refusing one the world can read.
+/// Reads the shared secret from a file, refusing one that anyone but its owner can reach.
 ///
-/// A secret in a world-readable file is not a secret, and a tool that reads it
-/// anyway lets the operator believe the stream is authenticated when any local
-/// user can sign into it. The contents are trimmed, as the receiver trims its
+/// A secret that a group or the world can read is not a secret, and one they can write
+/// can be replaced; a tool that accepts either lets the operator believe the stream is
+/// authenticated when another local user can sign into it. The contents are trimmed, as the receiver trims its
 /// own copy, so a trailing newline from an editor is not part of the key.
 pub fn read_secret(path: &Path) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.permissions().mode() & 0o004 != 0 {
+    if meta.permissions().mode() & 0o077 != 0 {
         return Err(format!(
-            "{}: the secret is world-readable (mode {:04o}); chmod 600 it",
+            "{}: the secret is accessible to other users (mode {:04o}); chmod 600 it",
             path.display(),
             meta.permissions().mode() & 0o7777
         ));
@@ -969,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_file_the_world_can_read_is_refused() {
+    fn a_secret_file_anyone_but_its_owner_can_reach_is_refused() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("tfps-hep-secret-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -978,7 +978,17 @@ mod tests {
         std::fs::write(&open, "s3cr3t\n").unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
         let e = read_secret(&open).unwrap_err();
-        assert!(e.contains("world"), "the refusal must say why: {e}");
+        assert!(e.contains("other users"), "the refusal must say why: {e}");
+        // Group-readable and group- or world-writable are refused too.
+        for mode in [0o640, 0o620, 0o602, 0o660, 0o604] {
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                read_secret(&open).is_err(),
+                "mode {mode:04o} must be refused"
+            );
+        }
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(read_secret(&open).is_ok(), "owner read-only is fine");
 
         let closed = dir.join("closed.key");
         std::fs::write(&closed, "  s3cr3t\n").unwrap();

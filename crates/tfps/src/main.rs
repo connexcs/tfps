@@ -161,7 +161,7 @@ USAGE: tfps [options]
       --hep-send HOST:PORT send a HEP v3 copy of every SIP message to this collector
       --hep-transport T    udp (default) or tcp -- how the copies reach it
       --hep-agent-id N     capture agent id in each HEP packet (default: 2033)
-      --hep-auth-file PATH the shared secret the collector expects (refused if world-readable)
+      --hep-auth-file PATH the shared secret the collector expects (refused unless owner-only)
       --hep-auth-mode M    plain (the key verbatim, Homer-style) or hmac (a signed per-message
                            token, sipnab-to-sipnab; default)
   -h, --help               this help
@@ -764,7 +764,7 @@ fn main() -> ExitCode {
         None => None,
         Some(target) => {
             let agent = args.hep_agent_id.unwrap_or(hep_forward::DEFAULT_AGENT_ID);
-            // The secret, when there is one. Refusing a file the world can read is
+            // The secret, when there is one. Refusing a file others can access is
             // the point: a stream the operator believes is authenticated, and that
             // any local user could sign into, is worse than one they know is open.
             let auth = match &args.hep_auth_file {
