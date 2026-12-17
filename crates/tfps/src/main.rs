@@ -988,7 +988,18 @@ fn main() -> ExitCode {
                 let on_port = args.ports.contains(&d.dst_port) || args.ports.contains(&d.src_port);
                 if on_port {
                     *seen_ports.entry(d.dst_port).or_insert(0) += 1;
-                    if let Some((f, _)) = forwarder.as_ref() {
+                    // Only what the engine itself reads as a SIP request or response is
+                    // forwarded: junk on a watched port must not fill the bounded queue and
+                    // push real evidence out, nor reach the collector as "SIP".
+                    let is_sip = forwarder.is_some()
+                        && matches!(
+                            tfps_core::sip::parse(d.payload),
+                            Some(
+                                tfps_core::sip::Message::Request(_)
+                                    | tfps_core::sip::Message::Response(_)
+                            )
+                        );
+                    if let (true, Some((f, _))) = (is_sip, forwarder.as_ref()) {
                         // The copy leaves before the verdict: a source condemned below is
                         // gone from the wire next, and this packet is the evidence.
                         let at = SystemTime::now()
