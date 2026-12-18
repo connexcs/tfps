@@ -21,8 +21,8 @@ use serde::Serialize;
 
 use tfps::ctl::{
     action_doc, audit_maps, banned_docs, dropped_docs, finite, log_docs, manual_attribution,
-    manual_record, map_addresses, now, record_manual, stats_docs, status_docs, unban_docs,
-    ActionDoc, Ctx, UnbanOutcome, UnbanTarget,
+    manual_record, map_addresses, now, record_manual, stats_docs_with_drops, status_docs,
+    unban_docs, ActionDoc, Ctx, UnbanOutcome, UnbanTarget,
 };
 use tfps::say;
 use tfps::store::{BlockRow, SourceFilter, Store};
@@ -297,7 +297,7 @@ fn status(args: &Args) -> Result<(), String> {
 /// project exists to avoid.
 fn stats(args: &Args) -> Result<(), String> {
     if args.json {
-        say!("{}", tfps::json_line(&stats_docs(&args.ctx())?)?);
+        say!("{}", tfps::json_line(&stats_docs_with_drops(&args.ctx())?)?);
         return Ok(());
     }
     match tfps::xdp::live_counters() {

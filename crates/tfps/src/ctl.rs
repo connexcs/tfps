@@ -139,6 +139,17 @@ pub fn status_docs(ctx: &Ctx) -> StatusDoc {
 /// The kernel counters and the condemnation summary are `null` rather than an
 /// error when their maps cannot be read, as `StatsDoc` describes.
 pub fn stats_docs(ctx: &Ctx) -> Result<StatsDoc, String> {
+    stats_docs_inner(ctx, false)
+}
+
+/// `tfps_ctl stats --json`: the same document, plus what the drop sensor knows
+/// (`kernel.reported`/`lost`, `still_sending`) when the program's counters can be read.
+/// The HTTP API keeps [`stats_docs`], so its JSON shape does not change.
+pub fn stats_docs_with_drops(ctx: &Ctx) -> Result<StatsDoc, String> {
+    stats_docs_inner(ctx, true)
+}
+
+fn stats_docs_inner(ctx: &Ctx, with_drops: bool) -> Result<StatsDoc, String> {
     let kernel = kernel_counters(ctx);
     let s = Store::open_readonly(&ctx.db)?;
     // `null`, not `(0, 0, 0)`, when the blocklist map cannot be opened —
@@ -191,6 +202,9 @@ pub fn stats_docs(ctx: &Ctx) -> Result<StatsDoc, String> {
         learned_doc(pairs, peers, countries, intl_calls),
         blocks,
     );
+    if !with_drops {
+        return Ok(doc);
+    }
     let Some(c) = live_counters_for(ctx) else {
         return Ok(doc);
     };
@@ -2087,6 +2101,12 @@ mod tests {
         assert_eq!(d.blocks.last_hour.total, 1);
         assert_eq!(d.blocks.last_hour.by_reason.get("scanner"), Some(&1));
         assert_eq!(d.learned.pairs, 0);
+        // The HTTP API's document never carries the drop fields; only the CLI's does.
+        assert!(d.still_sending.is_none());
+        assert!(d
+            .kernel
+            .as_ref()
+            .is_none_or(|k| k.reported.is_none() && k.lost.is_none()));
         let _ = std::fs::remove_file(&db);
     }
 

@@ -431,15 +431,21 @@ impl Ledger {
     /// difference — unless it went backwards, which is the per-source entry having
     /// been evicted and recreated: everything before the reset already counted, and
     /// the new value is everything since. One rule for events and for map reads.
-    fn absorb(s: &mut DropSummary, kernel_drops: u64) {
+    fn absorb(s: &mut DropSummary, kernel_drops: u64, from_map: bool) {
         let delta = if kernel_drops > s.kernel_count {
             kernel_drops - s.kernel_count
-        } else if kernel_drops == s.kernel_count {
+        } else if kernel_drops == s.kernel_count || !from_map {
+            // An event carrying a lower count than one already seen is the ordinary
+            // out-of-order delivery of several CPUs, not a reset: it adds nothing.
             0
         } else {
+            // The map itself reads lower than what was counted: the entry was evicted and
+            // recreated. Everything before the reset already counted.
             kernel_drops
         };
-        s.kernel_count = kernel_drops;
+        if from_map || kernel_drops > s.kernel_count {
+            s.kernel_count = kernel_drops;
+        }
         s.drops += delta;
     }
 
@@ -447,7 +453,7 @@ impl Ledger {
     /// an event. Not an announcement and not an event: the sample stays what it was.
     pub fn sync_count(&mut self, src: Ipv4Addr, kernel_drops: u64, now_ns: u64) {
         let s = self.entry(src, now_ns);
-        Self::absorb(s, kernel_drops);
+        Self::absorb(s, kernel_drops, true);
         // Known from the map alone, with no event to date it: it was first seen now.
         // Left at zero the row would read as an epoch-zero sighting, and be pruned.
         if s.drops > 0 && s.first_ns == 0 {
@@ -459,7 +465,7 @@ impl Ledger {
     /// Folds one event in and says how loudly to report it.
     pub fn record(&mut self, ev: &DropEvent) -> Announce {
         let s = self.entry(ev.src, ev.ts_ns);
-        Self::absorb(s, ev.drops);
+        Self::absorb(s, ev.drops, false);
         s.events += 1;
         if s.first_ns == 0 {
             s.first_ns = ev.ts_ns;
@@ -779,11 +785,23 @@ mod tests {
     #[test]
     fn a_kernel_counter_reset_does_not_move_the_count_backwards() {
         // The per-source window entry is LRU and can be evicted, which restarts the
-        // kernel's count. The drops before the reset happened; they stay counted.
+        // kernel's count. The drops before the reset happened; they stay counted. A
+        // reset is only believed when the map itself says so.
         let mut l = Ledger::new();
         l.record(&ev(10, A, 12));
-        l.record(&ev(20, A, 3));
+        l.sync_count(A, 3, 20_000_000_000);
         assert_eq!(l.summary(A).unwrap().drops, 15);
+    }
+
+    #[test]
+    fn events_delivered_out_of_order_do_not_overcount() {
+        // Several CPUs can submit 11 before an older 10: that is ordering, not a reset.
+        let mut l = Ledger::new();
+        l.record(&ev(10, A, 11));
+        l.record(&ev(10, A, 10));
+        assert_eq!(l.summary(A).unwrap().drops, 11);
+        l.record(&ev(11, A, 12));
+        assert_eq!(l.summary(A).unwrap().drops, 12);
     }
 
     #[test]
