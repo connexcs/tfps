@@ -950,7 +950,7 @@ for 443 does not cover 5061, and HEP over UDP covers no TCP.
 | `blocks` / `would_block` | behavioural verdicts (active / during learning) |
 | `sources` | distinct source IPs under watch |
 | `XDP: …` | what the kernel side actually did; `blocked_by_us` is what **this** process condemned; `reported`/`lost` are the drop events handed to userspace and the ones the ring buffer had no room for |
-| `still sending: …` | blocked sources seen dropping since start, and the most active of them with the kernel's exact drop count |
+| `still sending: …` | blocked sources seen dropping since start, and the most active of them with the kernel's drop count (exact while the per-source map has room; see below) |
 
 A packet dropped at XDP is invisible to everything below it, this process's own capture
 included, so the program reports what it drops on a ring buffer before dropping it. The
