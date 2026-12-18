@@ -178,16 +178,10 @@ pub fn stats_docs(ctx: &Ctx) -> Result<StatsDoc, String> {
         window(86_400)?,
         window(604_800)?,
     );
-    // The sample the XDP program reported of what it dropped, and its losses.
-    let drops = live_counters_for(ctx).map(|c| (c.reported, c.lost));
-    // `null` when the drop log cannot be read (a database last written by a daemon older
-    // than the drop log), never an empty list: "nothing was dropped" and "this tool could
-    // not tell" are different facts.
-    let still_sending = s
-        .dropped(STILL_SENDING, None)
-        .ok()
-        .map(|rows| explain_drops(ctx, rows));
-    Ok(stats_doc(
+    // The drop sensor's data, only when the program's counters can be read at all. A box
+    // whose counters are unreachable (or a shared map, which has none of ours) leaves the
+    // document exactly as it was, so a consumer of `/stats` sees no new nulls.
+    let doc = stats_doc(
         kernel,
         condemnation,
         traffic,
@@ -196,8 +190,18 @@ pub fn stats_docs(ctx: &Ctx) -> Result<StatsDoc, String> {
         calibration,
         learned_doc(pairs, peers, countries, intl_calls),
         blocks,
-    )
-    .with_drops(drops, still_sending))
+    );
+    let Some(c) = live_counters_for(ctx) else {
+        return Ok(doc);
+    };
+    // `null` when the drop log cannot be read (a database last written by a daemon older
+    // than the drop log), never an empty list: "nothing was dropped" and "this tool could
+    // not tell" are different facts.
+    let still_sending = s
+        .dropped(STILL_SENDING, None)
+        .ok()
+        .map(|rows| explain_drops(ctx, rows));
+    Ok(doc.with_drops(Some((c.reported, c.lost)), still_sending))
 }
 
 /// How many sources `stats` shows under `STILL SENDING`; `dropped` has the rest.

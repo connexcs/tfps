@@ -362,6 +362,11 @@ pub fn wall_secs(now_wall: u32, now_mono_ns: u64, ev_mono_ns: u64) -> u32 {
 pub struct Ledger {
     cap: usize,
     sources: HashMap<Ipv4Addr, DropSummary>,
+    /// The kernel running count each evicted source had reached. The kernel's own
+    /// per-source window map is evicted by a different policy, so an entry can outlive
+    /// its summary here; without this baseline the source's whole running total would
+    /// be counted a second time when it comes back.
+    evicted_counts: HashMap<Ipv4Addr, u64>,
 }
 
 impl Default for Ledger {
@@ -381,6 +386,7 @@ impl Ledger {
         Self {
             cap: cap.max(1),
             sources: HashMap::new(),
+            evicted_counts: HashMap::new(),
         }
     }
 
@@ -388,9 +394,13 @@ impl Ledger {
         if !self.sources.contains_key(&src) && self.sources.len() >= self.cap {
             self.evict();
         }
-        self.sources
-            .entry(src)
-            .or_insert_with(|| DropSummary::blank(src, now_ns))
+        let baseline = self.evicted_counts.remove(&src);
+        self.sources.entry(src).or_insert_with(|| {
+            let mut s = DropSummary::blank(src, now_ns);
+            // A source that comes back resumes from where its count stood.
+            s.kernel_count = baseline.unwrap_or(0);
+            s
+        })
     }
 
     fn evict(&mut self) {
@@ -398,8 +408,15 @@ impl Ledger {
         let mut by_age: Vec<(u64, Ipv4Addr)> =
             self.sources.values().map(|s| (s.last_ns, s.src)).collect();
         by_age.sort_unstable();
+        // Bounded like the sources: past the cap the baselines are forgotten wholesale,
+        // which can only double-count a source that returns after a long absence.
+        if self.evicted_counts.len() >= self.cap {
+            self.evicted_counts.clear();
+        }
         for (_, ip) in by_age.into_iter().take(n) {
-            self.sources.remove(&ip);
+            if let Some(s) = self.sources.remove(&ip) {
+                self.evicted_counts.insert(ip, s.kernel_count);
+            }
         }
     }
 
@@ -431,6 +448,12 @@ impl Ledger {
     pub fn sync_count(&mut self, src: Ipv4Addr, kernel_drops: u64, now_ns: u64) {
         let s = self.entry(src, now_ns);
         Self::absorb(s, kernel_drops);
+        // Known from the map alone, with no event to date it: it was first seen now.
+        // Left at zero the row would read as an epoch-zero sighting, and be pruned.
+        if s.drops > 0 && s.first_ns == 0 {
+            s.first_ns = now_ns;
+        }
+        s.last_ns = s.last_ns.max(now_ns);
     }
 
     /// Folds one event in and says how loudly to report it.
@@ -438,7 +461,7 @@ impl Ledger {
         let s = self.entry(ev.src, ev.ts_ns);
         Self::absorb(s, ev.drops);
         s.events += 1;
-        if s.events == 1 {
+        if s.first_ns == 0 {
             s.first_ns = ev.ts_ns;
         }
         s.last_ns = ev.ts_ns;
@@ -507,6 +530,18 @@ impl Ledger {
         }
         out.sort_by_key(|d| d.src);
         out
+    }
+}
+
+impl Ledger {
+    /// Takes back a flush whose rows were not persisted, so the next flush offers them
+    /// again. A source evicted in the meantime is gone with its counts; that loss is the
+    /// ledger's bound, not a silent one: it was already said when the source was evicted.
+    pub fn unflush(&mut self, src: Ipv4Addr, drops: u64, events: u64) {
+        if let Some(s) = self.sources.get_mut(&src) {
+            s.flushed_drops = s.flushed_drops.saturating_sub(drops);
+            s.flushed_events = s.flushed_events.saturating_sub(events);
+        }
     }
 }
 
@@ -963,6 +998,51 @@ mod tests {
         assert!(
             line.contains("reason=unrecorded detail=-"),
             "a block this process did not place must not be given an invented reason: {line}"
+        );
+    }
+
+    #[test]
+    fn a_flush_that_could_not_be_persisted_is_offered_again() {
+        let mut l = Ledger::new();
+        l.record(&ev(10, A, 7));
+        let first = l.flush();
+        assert_eq!((first[0].drops, first[0].events), (7, 1));
+        // The database write failed: the deltas go back.
+        l.unflush(A, first[0].drops, first[0].events);
+        l.record(&ev(20, A, 9));
+        let again = l.flush();
+        assert_eq!(
+            (again[0].drops, again[0].events),
+            (9, 2),
+            "nothing lost: the failed batch and what came after it"
+        );
+        assert!(l.flush().is_empty());
+    }
+
+    #[test]
+    fn an_evicted_source_that_returns_does_not_count_its_old_drops_twice() {
+        let mut l = Ledger::with_capacity(2);
+        l.sync_count(A, 100, 1_000_000_000);
+        let _ = l.flush();
+        // Two newcomers push A out.
+        l.sync_count(B, 5, 2_000_000_000);
+        l.sync_count(Ipv4Addr::new(192, 0, 2, 1), 5, 3_000_000_000);
+        assert!(l.summary(A).is_none(), "A was evicted");
+        // The kernel still holds A at 130: only the 30 since are new.
+        l.sync_count(A, 130, 4_000_000_000);
+        assert_eq!(l.summary(A).expect("back").drops, 30);
+    }
+
+    #[test]
+    fn a_source_known_only_from_the_map_is_first_seen_now_not_at_the_epoch() {
+        let mut l = Ledger::new();
+        l.sync_count(A, 7, 20_000_000_000);
+        let d = l.flush().remove(0);
+        assert_eq!(d.first_ns, 20_000_000_000);
+        let row = d.to_row(1_700_000_000, 20_000_000_000);
+        assert_eq!(
+            row.first_ts, 1_700_000_000,
+            "not zero, so it is not pruned at once"
         );
     }
 }

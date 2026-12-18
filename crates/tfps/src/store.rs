@@ -535,10 +535,15 @@ impl Store {
     /// ring buffer exists to remove.
     pub fn record_drops(&self, rows: &[DropRow]) -> Result<(), String> {
         let clamp = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        // One transaction: a batch is written whole or not at all, so the caller can
+        // hand the deltas back and retry without double-counting a partial write.
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("recording drops: {e}"))?;
         for r in rows {
-            self.conn
-                .execute(
-                    "INSERT INTO drop_log
+            tx.execute(
+                "INSERT INTO drop_log
                          (ip, first_ts, last_ts, drops, events, last_port, last_len,
                           last_proto, last_line)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -550,21 +555,22 @@ impl Store {
                          last_len   = excluded.last_len,
                          last_proto = excluded.last_proto,
                          last_line  = excluded.last_line",
-                    params![
-                        r.ip,
-                        r.first_ts,
-                        r.last_ts,
-                        clamp(r.drops),
-                        clamp(r.events),
-                        r.last_port,
-                        r.last_len,
-                        r.last_proto,
-                        r.last_line
-                    ],
-                )
-                .map(|_| ())
-                .map_err(|e| format!("recording drops from {}: {e}", r.ip))?;
+                params![
+                    r.ip,
+                    r.first_ts,
+                    r.last_ts,
+                    clamp(r.drops),
+                    clamp(r.events),
+                    r.last_port,
+                    r.last_len,
+                    r.last_proto,
+                    r.last_line
+                ],
+            )
+            .map(|_| ())
+            .map_err(|e| format!("recording drops from {}: {e}", r.ip))?;
         }
+        tx.commit().map_err(|e| format!("recording drops: {e}"))?;
         Ok(())
     }
 
@@ -1808,6 +1814,29 @@ mod tests {
         assert!(
             s.dropped(10, None).is_err(),
             "a broken read is an error, not an empty result"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_batch_of_drops_is_written_whole_or_not_at_all() {
+        let path = fresh("drops-atomic");
+        let s = Store::open(&path).unwrap();
+        // The second row cannot be written: a text column holds a value no row may.
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER no_bad BEFORE INSERT ON drop_log
+                 WHEN NEW.ip = 'bad' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        let err = s.record_drops(&[
+            drop_row("198.51.100.1", 100, 1, 1, "a"),
+            drop_row("bad", 100, 1, 1, "b"),
+        ]);
+        assert!(err.is_err());
+        assert!(
+            s.dropped(10, None).unwrap().is_empty(),
+            "a partial batch would double-count when the caller retries"
         );
         let _ = std::fs::remove_file(&path);
     }

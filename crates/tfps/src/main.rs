@@ -1236,7 +1236,10 @@ fn main() -> ExitCode {
                 if let Some(e) = enforcer.as_ref() {
                     let rows = e.flush_drops(t.0);
                     if let Err(err) = s.record_drops(&rows) {
-                        eprintln!("WARNING: {err}");
+                        eprintln!("WARNING: {err} (will retry at the next checkpoint)");
+                        // Nothing was written (the batch is one transaction), so the
+                        // deltas stay owed rather than being lost.
+                        e.unflush_drops(&rows);
                     }
                 }
                 s.drops_prune(t.0.saturating_sub(90 * 24 * 3600));

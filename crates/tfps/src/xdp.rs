@@ -400,6 +400,14 @@ impl Enforcer {
             .unwrap_or_default()
     }
 
+    /// Hands back rows `flush_drops` gave that could not be persisted, so the next
+    /// checkpoint offers them again instead of losing them.
+    pub fn unflush_drops(&self, rows: &[DropRow]) {
+        if let Some(d) = self.drops.as_ref() {
+            d.unflush(rows);
+        }
+    }
+
     /// `(malformed, unannounced, unsynced)`: records the drain thread could not read,
     /// lines it could not queue, and per-source map entries the report could not
     /// read. Each is a defect worth a warning, never a silent zero.
@@ -565,6 +573,15 @@ impl DropSensor {
             .iter()
             .map(|d| d.to_row(now_wall, mono))
             .collect()
+    }
+
+    fn unflush(&self, rows: &[DropRow]) {
+        let mut l = lock_ledger(&self.ledger);
+        for r in rows {
+            if let Ok(ip) = r.ip.parse() {
+                l.unflush(ip, r.drops, r.events);
+            }
+        }
     }
 
     fn losses(&self) -> (u64, u64, u64) {
