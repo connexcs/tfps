@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::drops::DropRow;
 use crate::store::{BlockRow, Store};
 use crate::xdp::{monotonic_ns, Blocklist};
 
@@ -78,12 +79,18 @@ pub fn audit_maps(
 /// (none when it enforces through a shared map, whose counters are not ours);
 /// otherwise the command line's lookup by name.
 pub fn kernel_counters(ctx: &Ctx) -> Option<(u64, u64, u64)> {
-    let c = match &ctx.state {
+    let c = live_counters_for(ctx)?;
+    Some((c.seen, c.dropped, c.expired))
+}
+
+/// All the XDP counters, including the drop sample's `reported` and `lost`, under the
+/// same lookup rule as [`kernel_counters`].
+pub fn live_counters_for(ctx: &Ctx) -> Option<crate::xdp::Counters> {
+    match &ctx.state {
         Some(path) => crate::xdp::counters_by_id(crate::state::read_live(path).ok()?.counters?),
         None => crate::xdp::live_counters(),
     }
-    .ok()?;
-    Some((c.seen, c.dropped, c.expired))
+    .ok()
 }
 
 /// Every entry in the block map `ctx` names, as `(address, expiry in monotonic
@@ -132,6 +139,17 @@ pub fn status_docs(ctx: &Ctx) -> StatusDoc {
 /// The kernel counters and the condemnation summary are `null` rather than an
 /// error when their maps cannot be read, as `StatsDoc` describes.
 pub fn stats_docs(ctx: &Ctx) -> Result<StatsDoc, String> {
+    stats_docs_inner(ctx, false)
+}
+
+/// `tfps_ctl stats --json`: the same document, plus what the drop sensor knows
+/// (`kernel.reported`/`lost`, `still_sending`) when the program's counters can be read.
+/// The HTTP API keeps [`stats_docs`], so its JSON shape does not change.
+pub fn stats_docs_with_drops(ctx: &Ctx) -> Result<StatsDoc, String> {
+    stats_docs_inner(ctx, true)
+}
+
+fn stats_docs_inner(ctx: &Ctx, with_drops: bool) -> Result<StatsDoc, String> {
     let kernel = kernel_counters(ctx);
     let s = Store::open_readonly(&ctx.db)?;
     // `null`, not `(0, 0, 0)`, when the blocklist map cannot be opened —
@@ -171,7 +189,10 @@ pub fn stats_docs(ctx: &Ctx) -> Result<StatsDoc, String> {
         window(86_400)?,
         window(604_800)?,
     );
-    Ok(stats_doc(
+    // The drop sensor's data, only when the program's counters can be read at all. A box
+    // whose counters are unreachable (or a shared map, which has none of ours) leaves the
+    // document exactly as it was, so a consumer of `/stats` sees no new nulls.
+    let doc = stats_doc(
         kernel,
         condemnation,
         traffic,
@@ -180,7 +201,97 @@ pub fn stats_docs(ctx: &Ctx) -> Result<StatsDoc, String> {
         calibration,
         learned_doc(pairs, peers, countries, intl_calls),
         blocks,
-    ))
+    );
+    if !with_drops {
+        return Ok(doc);
+    }
+    let Some(c) = live_counters_for(ctx) else {
+        return Ok(doc);
+    };
+    // `null` when the drop log cannot be read (a database last written by a daemon older
+    // than the drop log), never an empty list: "nothing was dropped" and "this tool could
+    // not tell" are different facts.
+    let still_sending = s
+        .dropped(STILL_SENDING, None)
+        .ok()
+        .map(|rows| explain_drops(ctx, rows));
+    Ok(doc.with_drops(Some((c.reported, c.lost)), still_sending))
+}
+
+/// How many sources `stats` shows under `STILL SENDING`; `dropped` has the rest.
+pub const STILL_SENDING: usize = 5;
+
+/// `dropped --json`: what blocked sources kept sending, from the table the daemon
+/// flushes at checkpoint, most dropped first, at most `limit` rows, optionally for one
+/// address. Each row is explained by the rule `banned` uses.
+pub fn dropped_docs(ctx: &Ctx, limit: usize, ip: Option<&str>) -> Result<Vec<DroppedDoc>, String> {
+    let s = Store::open_readonly(&ctx.db)?;
+    Ok(explain_drops(ctx, s.dropped(limit, ip)?))
+}
+
+/// Each drop row with the attribution `banned` would give its address: one rule, so
+/// the same address is never a scanner in one listing and unattributed in the other.
+fn explain_drops(ctx: &Ctx, rows: Vec<DropRow>) -> Vec<DroppedDoc> {
+    let entries: Vec<(Ipv4Addr, u64)> = rows
+        .iter()
+        .filter_map(|r| r.ip.parse().ok().map(|ip| (ip, 0)))
+        .collect();
+    let mut why: std::collections::HashMap<String, BannedDoc> = attribute_entries(ctx, &entries)
+        .into_iter()
+        .map(|d| (d.ip.clone(), d))
+        .collect();
+    rows.into_iter()
+        .map(|r| {
+            let b = why.remove(&r.ip);
+            dropped_doc(r, b)
+        })
+        .collect()
+}
+
+/// What `dropped --json` says about one source, and what `stats --json` lists under
+/// `still_sending`.
+///
+/// `drops` is the kernel's exact count; `events` is the sample the XDP program
+/// reported (the first few drops per source per second). Times are epoch seconds, as
+/// everywhere else in this contract. `reason`/`detail`/`source` follow `banned
+/// --json`: `null` when nothing explains the block, `source` only on a manual ban.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DroppedDoc {
+    pub ip: String,
+    pub drops: u64,
+    pub events: u64,
+    pub first_seen: u32,
+    pub last_seen: u32,
+    pub last_port: u16,
+    pub last_len: u16,
+    pub last_proto: &'static str,
+    pub last_line: String,
+    pub reason: Option<String>,
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// One drop row with its explanation, if any.
+pub fn dropped_doc(r: DropRow, why: Option<BannedDoc>) -> DroppedDoc {
+    let (reason, detail, source) = match why {
+        Some(b) => (b.reason, b.detail, b.source),
+        None => (None, None, None),
+    };
+    DroppedDoc {
+        ip: r.ip,
+        drops: r.drops,
+        events: r.events,
+        first_seen: r.first_ts,
+        last_seen: r.last_ts,
+        last_port: r.last_port,
+        last_len: r.last_len,
+        last_proto: crate::drops::proto_name(r.last_proto),
+        last_line: r.last_line,
+        reason,
+        detail,
+        source,
+    }
 }
 
 /// `banned --why --json`: every condemned source, with its reason, its
@@ -494,6 +605,13 @@ pub struct KernelDoc {
     pub seen: u64,
     pub dropped: u64,
     pub expired: u64,
+    /// Drop events the XDP program handed to the daemon: the sample, not the volume.
+    /// Absent when the document was built from the three basic counters only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported: Option<u64>,
+    /// Drop events the ring buffer had no room for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<u64>,
 }
 
 /// The TRAFFIC block of `stats --json`: the last checkpoint's counters,
@@ -566,6 +684,28 @@ pub struct StatsDoc {
     pub calibration: Option<std::collections::BTreeMap<String, Option<f64>>>,
     pub learned: LearnedDoc,
     pub blocks: BlocksDoc,
+    /// The `STILL SENDING` block: the most active blocked sources the daemon has seen
+    /// dropping, from `drop_log`. Absent when the document was not built with the drop
+    /// log; `null` when that table cannot be read, never an empty list when it cannot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub still_sending: Option<Option<Vec<DroppedDoc>>>,
+}
+
+impl StatsDoc {
+    /// Adds what the drop sensor knows: the sample counters into the kernel block, and
+    /// the `still_sending` list. `drops` is `(reported, lost)`.
+    pub fn with_drops(
+        mut self,
+        drops: Option<(u64, u64)>,
+        still_sending: Option<Vec<DroppedDoc>>,
+    ) -> Self {
+        if let (Some(k), Some((reported, lost))) = (self.kernel.as_mut(), drops) {
+            k.reported = Some(reported);
+            k.lost = Some(lost);
+        }
+        self.still_sending = Some(still_sending);
+        self
+    }
 }
 
 /// The four totals the human `LEARNED` block prints.
@@ -676,6 +816,8 @@ pub fn stats_doc(
             seen,
             dropped,
             expired,
+            reported: None,
+            lost: None,
         }),
         condemnation: condemnation.map(|(condemned_now, perimeter_manual, apiban_feed_only)| {
             CondemnationDoc {
@@ -690,6 +832,7 @@ pub fn stats_doc(
         calibration,
         learned,
         blocks,
+        still_sending: None,
     }
 }
 
@@ -1958,6 +2101,12 @@ mod tests {
         assert_eq!(d.blocks.last_hour.total, 1);
         assert_eq!(d.blocks.last_hour.by_reason.get("scanner"), Some(&1));
         assert_eq!(d.learned.pairs, 0);
+        // The HTTP API's document never carries the drop fields; only the CLI's does.
+        assert!(d.still_sending.is_none());
+        assert!(d
+            .kernel
+            .as_ref()
+            .is_none_or(|k| k.reported.is_none() && k.lost.is_none()));
         let _ = std::fs::remove_file(&db);
     }
 
@@ -2169,5 +2318,100 @@ mod tests {
             code.matches("manual_dir(ctx)").count() >= 2,
             "record_manual and manual_record"
         );
+    }
+
+    // ---- what XDP dropped ----
+
+    fn drop_row(ip: &str, drops: u64) -> DropRow {
+        DropRow {
+            ip: ip.to_string(),
+            first_ts: 100,
+            last_ts: 160,
+            drops,
+            events: 4,
+            last_port: 5060,
+            last_len: 300,
+            last_proto: 17,
+            last_line: "OPTIONS sip:100@example.test SIP/2.0".to_string(),
+        }
+    }
+
+    fn empty_stats(kernel: Option<(u64, u64, u64)>) -> StatsDoc {
+        stats_doc(
+            kernel,
+            None,
+            None,
+            None,
+            None,
+            None,
+            learned_doc(0, 0, 0, 0),
+            blocks_doc(0, vec![], vec![], vec![]),
+        )
+    }
+
+    /// Without the drop sensor's data the document is byte-for-byte what it was.
+    #[test]
+    fn a_stats_document_without_drop_data_keeps_its_old_shape() {
+        let line = crate::json_line(&empty_stats(Some((100, 40, 3)))).unwrap();
+        assert!(
+            line.contains(r#""kernel":{"seen":100,"dropped":40,"expired":3}"#),
+            "{line}"
+        );
+        assert!(!line.contains("still_sending"), "{line}");
+    }
+
+    #[test]
+    fn the_drop_sample_and_its_losses_join_the_kernel_block() {
+        let line = crate::json_line(
+            &empty_stats(Some((100, 40, 3))).with_drops(Some((4, 1)), Some(vec![])),
+        )
+        .unwrap();
+        assert!(
+            line.contains(r#""expired":3,"reported":4,"lost":1}"#),
+            "{line}"
+        );
+        assert!(line.ends_with(r#""still_sending":[]}"#), "{line}");
+    }
+
+    /// An unreadable drop log is `null`; an empty one is `[]`.
+    #[test]
+    fn an_unreadable_drop_log_is_null_not_empty() {
+        let line = crate::json_line(&empty_stats(None).with_drops(None, None)).unwrap();
+        assert!(line.ends_with(r#""still_sending":null}"#), "{line}");
+        let one = crate::json_line(&empty_stats(None).with_drops(
+            None,
+            Some(vec![dropped_doc(drop_row("198.51.100.7", 30), None)]),
+        ))
+        .unwrap();
+        assert!(one.contains(r#""ip":"198.51.100.7","drops":30"#), "{one}");
+    }
+
+    #[test]
+    fn a_dropped_document_carries_the_kernel_count_and_the_sampled_request() {
+        let why = banned_doc(
+            "198.51.100.7",
+            Some(("scanner", "sipvicious")),
+            Some(100),
+            None,
+        );
+        let line = crate::json_line(&dropped_doc(drop_row("198.51.100.7", 30), Some(why))).unwrap();
+        assert_eq!(
+            line,
+            r#"{"ip":"198.51.100.7","drops":30,"events":4,"first_seen":100,"last_seen":160,"last_port":5060,"last_len":300,"last_proto":"udp","last_line":"OPTIONS sip:100@example.test SIP/2.0","reason":"scanner","detail":"sipvicious"}"#
+        );
+        let unexplained =
+            crate::json_line(&dropped_doc(drop_row("198.51.100.9", 1), None)).unwrap();
+        assert!(
+            unexplained.ends_with(r#""reason":null,"detail":null}"#),
+            "nothing explains it, and the document says so rather than guessing: {unexplained}"
+        );
+    }
+
+    #[test]
+    fn a_manual_ban_names_its_source_on_a_dropped_row() {
+        let why = banned_doc("198.51.100.7", Some(("manual", "noisy")), None, None)
+            .with_source(Some("alice"));
+        let d = dropped_doc(drop_row("198.51.100.7", 2), Some(why));
+        assert_eq!(d.source.as_deref(), Some("alice"));
     }
 }

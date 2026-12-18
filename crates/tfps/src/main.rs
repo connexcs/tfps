@@ -610,13 +610,30 @@ fn main() -> ExitCode {
             .clone()
             .or_else(xdp::default_interface)
             .unwrap_or_else(|| "eth0".to_string());
-        match xdp::Enforcer::attach(&args.shared_map, &args.xdp_obj, &iface, &args.ports) {
+        match xdp::Enforcer::attach(
+            &args.shared_map,
+            &args.xdp_obj,
+            &iface,
+            &args.ports,
+            args.verbose,
+        ) {
             Ok(e) => {
                 say!(
                     "  enforcement       : {} — garbage vanishes from sngrep",
                     e.mode
                 );
                 say!("  block expires in  : {}s", args.block_ttl);
+                // A drop is invisible to everything below XDP, this process included.
+                // Whether it can be seen at all is stated here, because "nothing
+                // dropped" and "cannot see what dropped" must never read the same.
+                if e.drops_observable() {
+                    say!(
+                        "  dropped traffic   : reported (first few drops per source per \
+                         second; DROPPED lines, tfps_ctl dropped)"
+                    );
+                } else {
+                    say!("  dropped traffic   : NOT observable from this process");
+                }
                 Some(e)
             }
             Err(err) => {
@@ -677,7 +694,10 @@ fn main() -> ExitCode {
         };
         let enforcing = enforcer.is_some();
         let mut place = |ip: Ipv4Addr, ttl: u64| match enforcer.as_mut() {
-            Some(e) => e.block(ip, ttl),
+            // So the DROPPED lines that follow can say why.
+            Some(e) => e
+                .block(ip, ttl)
+                .map(|()| e.note_block(ip, "manual", "re-applied")),
             None => Err("no enforcer".to_string()),
         };
         let report = tfps::manual_log::reapply(
@@ -891,7 +911,10 @@ fn main() -> ExitCode {
                             continue;
                         }
                         match e.block(ip, u64::from(APIBAN_RETENTION_SECS)) {
-                            Ok(()) => restored += 1,
+                            Ok(()) => {
+                                e.note_block(ip, "apiban", "restored");
+                                restored += 1;
+                            }
                             // Announcing a restore that did not happen would leave the
                             // operator believing in protection that is not there.
                             Err(_) => failed += 1,
@@ -928,6 +951,11 @@ fn main() -> ExitCode {
     // mirrored port that XDP does not cover.
     let mut coverage = tfps::hep::Coverage::new(start.0);
     let mut hep_port_warned = std::collections::BTreeSet::new();
+    // The drop sensor's own losses: said once each time they grow, never absorbed.
+    let mut lost_warned_at = 0u64;
+    let mut unannounced_warned_at = 0u64;
+    let mut unsynced_warned_at = 0u64;
+    let mut malformed_warned = false;
 
     loop {
         // A one-second wait so the loop wakes even with no traffic. **Without this the
@@ -1096,6 +1124,14 @@ fn main() -> ExitCode {
             }
         }
 
+        // What the program dropped, as its drain thread reported it. Non-blocking, and
+        // already rate-limited per source, so a blocked flood costs one line a minute.
+        if let Some(e) = enforcer.as_ref() {
+            for a in e.drop_announcements() {
+                say!("{}", a.line);
+            }
+        }
+
         // APIBAN batches, if any. Non-blocking: it only drains what has already arrived.
         if let (Some(rx), Some(e)) = (apiban_rx.as_ref(), enforcer.as_mut()) {
             while let Ok(batch) = rx.try_recv() {
@@ -1117,7 +1153,10 @@ fn main() -> ExitCode {
                     &batch.ips,
                     |ip| ignoreip.exempt(ip).map(str::to_string),
                     |ip| engine.is_known_peer(ip, t),
-                    |ip| e.block(ip, u64::from(APIBAN_RETENTION_SECS)),
+                    |ip| {
+                        e.block(ip, u64::from(APIBAN_RETENTION_SECS))
+                            .map(|()| e.note_block(ip, "apiban", "feed"))
+                    },
                 );
                 for (ip, rule) in &applied.exempt {
                     say!("APIBAN: {ip} not blocked, ignoreip={rule}");
@@ -1191,6 +1230,19 @@ fn main() -> ExitCode {
                     eprintln!("WARNING: could not prune the manual-action record: {e}");
                 }
                 s.apiban_prune(t.0.saturating_sub(APIBAN_RETENTION_SECS));
+                // What the blocked sources kept sending, as deltas since the last
+                // checkpoint. Never fatal, never silent: a lost row is a blocked source
+                // whose behaviour reads as "nothing happened".
+                if let Some(e) = enforcer.as_ref() {
+                    let rows = e.flush_drops(t.0);
+                    if let Err(err) = s.record_drops(&rows) {
+                        eprintln!("WARNING: {err} (will retry at the next checkpoint)");
+                        // Nothing was written (the batch is one transaction), so the
+                        // deltas stay owed rather than being lost.
+                        e.unflush_drops(&rows);
+                    }
+                }
+                s.drops_prune(t.0.saturating_sub(90 * 24 * 3600));
                 // Known-good peers persist in every mode — they are perimeter protection.
                 if let Err(e) = s.save_known_peers(engine.export_known_peers()) {
                     eprintln!("WARNING: could not persist known peers: {e}");
@@ -1235,13 +1287,60 @@ fn main() -> ExitCode {
                 if e.has_own_counters() {
                     let c = e.counters();
                     say!(
-                        "    XDP: dropped={} seen={} expired={} in_map={} blocked_by_us={}",
+                        "    XDP: dropped={} seen={} expired={} reported={} lost={} in_map={} blocked_by_us={}",
                         c.dropped,
                         c.seen,
                         c.expired,
+                        c.reported,
+                        c.lost,
                         e.blocked_count(),
                         e.blocked_by_us
                     );
+                    let (n, top) = e.dropped_sources(3);
+                    if n > 0 {
+                        let top: Vec<String> = top
+                            .iter()
+                            .map(|s| format!("{}x{}", s.src, s.drops))
+                            .collect();
+                        say!(
+                            "    still sending: {n} blocked sources, most: {}",
+                            top.join(" ")
+                        );
+                    }
+                    // A thinner sample than the policy says is a fact the operator
+                    // reads counts through; each of these is said once as it grows.
+                    if c.lost > lost_warned_at {
+                        eprintln!(
+                            "WARNING: {} drop events had no room in the ring buffer — the \
+                             sample of dropped traffic is thinner than the policy says",
+                            c.lost
+                        );
+                        lost_warned_at = c.lost;
+                    }
+                    let (malformed, unannounced, unsynced) = e.drop_sensor_losses();
+                    if unsynced > unsynced_warned_at {
+                        eprintln!(
+                            "WARNING: {unsynced} per-source drop counts could not be read \
+                             from the kernel map — the counts above may stop at the last \
+                             reported packet"
+                        );
+                        unsynced_warned_at = unsynced;
+                    }
+                    if malformed > 0 && !malformed_warned {
+                        eprintln!(
+                            "WARNING: {malformed} drop events could not be read — the BPF \
+                             object and this binary disagree on the event layout; rebuild \
+                             both from the same checkout"
+                        );
+                        malformed_warned = true;
+                    }
+                    if unannounced > unannounced_warned_at {
+                        eprintln!(
+                            "WARNING: {unannounced} DROPPED lines were not printed because \
+                             the main loop fell behind"
+                        );
+                        unannounced_warned_at = unannounced;
+                    }
                 } else {
                     // A third-party map: the total is mostly theirs. Only what this
                     // process wrote can be claimed as ours.
@@ -1374,11 +1473,17 @@ struct Policy {
 /// Whatever places a block. The XDP enforcer in the daemon; a recorder in tests.
 trait Blocker {
     fn block(&mut self, ip: Ipv4Addr, ttl_secs: u64) -> Result<(), String>;
+    /// Remembers why `ip` was blocked, so the DROPPED lines that follow can say.
+    fn note_block(&mut self, _ip: Ipv4Addr, _kind: &str, _detail: &str) {}
 }
 
 impl Blocker for xdp::Enforcer {
     fn block(&mut self, ip: Ipv4Addr, ttl_secs: u64) -> Result<(), String> {
         xdp::Enforcer::block(self, ip, ttl_secs)
+    }
+
+    fn note_block(&mut self, ip: Ipv4Addr, kind: &str, detail: &str) {
+        xdp::Enforcer::note_block(self, ip, kind, detail)
     }
 }
 
@@ -1482,6 +1587,8 @@ fn settle(
             match blocker {
                 Some(b) => match b.block(subject, p.block_ttl) {
                     Ok(()) => {
+                        // So the DROPPED lines that follow can say why.
+                        b.note_block(subject, kind, detail);
                         say!(
                             "BLOCKED peer={subject} reason={kind} detail={detail} ttl={}s",
                             p.block_ttl
