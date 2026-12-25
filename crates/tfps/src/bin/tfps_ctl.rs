@@ -1290,7 +1290,10 @@ fn forget(args: &Args) -> Result<(), String> {
     // A running daemon holds the working set in memory and would write it straight back at
     // the next checkpoint. Deleting rows underneath it would look like it worked and then
     // quietly undo itself — the exact class of silent failure this project exists to avoid.
-    if Blocklist::open(args.map.as_deref()).is_ok() {
+    // A daemon is running if its process is, whether or not its block map can be opened.
+    if Blocklist::open(args.map.as_deref()).is_ok()
+        || !tfps::state::daemon_pids(Path::new("/proc")).is_empty()
+    {
         return Err(
             "tfps appears to be running: its in-memory state would be written back at the \
              next checkpoint, undoing this. Stop the service first (systemctl stop tfps)."

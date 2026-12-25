@@ -540,7 +540,7 @@ fn remove_each(
 /// without them has exactly the blindness the command was written to prevent.
 ///
 /// `map` is `Blocklist::source` — which of the three planes was opened: an
-/// explicit pin, the shared pin the daemon was told to use, or the daemon's own map by name.
+/// explicit pin, the shared pin the daemon was told to use, or the daemon's own map.
 /// The human path prints it as `enforcement :`; a program needs it to tell the
 /// daemon's own enforcement from somebody else's map, and it is free at the
 /// call site.
@@ -1257,7 +1257,7 @@ mod tests {
     }
 
     /// `Blocklist::open` prefers an explicit pin, then the map the running daemon
-    /// names (its own or a shared one), then our own map by name, and records which in `b.source` "for the
+    /// names (its own or a shared one), then the map that daemon holds open, and records which in `b.source` "for the
     /// operator to see which plane they are editing" (its own words). The human
     /// path prints that string; without it in the document, a program cannot
     /// tell the daemon's own map from a third party's pinned one, which is the

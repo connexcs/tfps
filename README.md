@@ -396,7 +396,9 @@ One interface holds one XDP program. If another product already runs one and pin
 map (a `hash<u32,u64>`), set `"drop_map": "/sys/fs/bpf/…"` (or `--drop-map`) and TFPS writes
 its blocks into that map instead of loading its own program. This is **opt-in**: a pinned map
 that merely exists is ignored, with one line in the journal saying so, because a pin does not
-prove that anything enforces through it. Blocks written to a shared map belong to that map:
+prove that anything enforces through it. And if the map you named cannot be opened, TFPS does
+not attach its own program instead: it raises the `enforcement INACTIVE` alarm and only
+observes until you correct the path or remove the setting, and restart it. Blocks written to a shared map belong to that map:
 they stay in it, until they expire, after TFPS stops.
 
 ### `peers` — the dial plan per PBX
@@ -678,6 +680,11 @@ names a process that is gone) or enforcement is inactive, the block routes answe
 so. `/v1/status` takes the XDP attach mode and interface from the same file, and the
 `tfps_xdp_*` metrics read the counters map it names; with a shared map those counters are its
 owner's, and they are left out.
+
+The other `tfps_ctl` commands read the same file. If it is missing or unreadable they use the
+block map the running `tfps` process has open, and if that does not settle it they stop with an
+error rather than edit a map that may not be TFPS's: name a shared map with `--map PATH`, or
+restart `tfps`.
 
 ### Dashboard
 

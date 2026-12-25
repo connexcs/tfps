@@ -15,7 +15,24 @@ fn a_block_reaches_the_kernel_map_and_can_be_lifted() {
     enforcer.block(ip, 60).expect("block in the kernel map");
     assert_eq!(enforcer.blocked_count(), 1, "one source is condemned");
 
-    let mut live = Blocklist::open(None).expect("open the live map");
+    // As the daemon publishes it and `tfps_ctl` finds it.
+    let state = std::env::temp_dir().join(format!("tfps-e2e-{}.json", std::process::id()));
+    let (pid, pid_start) = tfps::state::this_process();
+    tfps::state::write(
+        &state,
+        &tfps::state::State {
+            pid,
+            pid_start,
+            started_at: 1,
+            map: enforcer.active_map().expect("our own map"),
+            counters: enforcer.counters_id(),
+            mode: None,
+            interface: None,
+        },
+    )
+    .expect("publish the state");
+    let mut live = Blocklist::open_from_state(&state).expect("open the live map");
+    let _ = std::fs::remove_file(&state);
     let entries = live.entries().expect("list the live map");
     assert!(
         entries.iter().any(|(candidate, _)| *candidate == ip),

@@ -1265,10 +1265,14 @@ struct Queued {
     since: Instant,
 }
 
-/// Answers a connection that will not be served, without waiting on it.
+/// Answers a connection that will not be served, without ever waiting on it: this
+/// runs in the accept loop, where a wait would hold up every other client. One
+/// non-blocking write, which takes the whole short answer into the empty buffer of
+/// a new socket whether or not the client reads; if it cannot, the answer is lost.
 fn turn_away(mut s: TcpStream, status: u16, message: &str) {
-    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
-    let _ = s.write_all(&Response::error(status, message).to_bytes());
+    if s.set_nonblocking(true).is_ok() {
+        let _ = s.write(&Response::error(status, message).to_bytes());
+    }
 }
 
 /// Accepts connections forever, handing each to one of [`WORKERS`] threads.
@@ -2720,6 +2724,26 @@ mod tests {
         assert!(peers.enter(ip).is_some(), "one place came back");
         drop(held);
         assert!(peers.0.lock().unwrap().is_empty(), "nothing is remembered");
+    }
+
+    /// Turning a connection away never waits for its client, even when nothing more
+    /// fits in the socket: the accept loop does it, and must get back to accepting.
+    #[test]
+    fn turning_away_a_client_that_does_not_read_takes_no_time() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut stream = l.accept().unwrap().0;
+        stream.set_nonblocking(true).unwrap();
+        while stream.write(&[0; 64 * 1024]).is_ok() {}
+        while stream.write(&[0]).is_ok() {}
+        stream.set_nonblocking(false).unwrap();
+        let start = Instant::now();
+        turn_away(stream, 429, "too many connections from this address");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
