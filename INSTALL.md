@@ -3,7 +3,7 @@
 One line, on the machine that runs your SIP service:
 
 ```sh
-curl -fsSL https://tfps.co/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/connexcs/tfps/master/docs/install.sh | sh
 ```
 
 It asks for `sudo` if you are not root. Two minutes later `tfps` is running as a systemd
@@ -34,10 +34,15 @@ notices. Nothing in the installer changes your SIP service, your firewall or you
 2. **Installs `clang`, `bpftool` and the libbpf headers** when they are not there, through `apt-get` or `dnf`.
 3. **Gets the binaries**, from the first of these that applies:
    - `TFPS_TARBALL` — a release tarball you already have (see below);
-   - the repository, when you run it from a checkout;
-   - the **latest GitHub release**, verified against its published SHA-256;
-   - the **source**, built on the spot — only when the host has memory to spare, because
-     a Rust build on a small box can starve the SIP service the tool exists to protect.
+   - the repository, when you run `packaging/install.sh` from a checkout (the one-liner
+     never does this, whatever directory you run it in);
+   - the **latest GitHub release**, checked against its published SHA-256;
+   - the **source** (the tip of `master`), built on the spot — only when there is no release,
+     you set `TFPS_ALLOW_SOURCE=1`, and the host has memory to spare, because a Rust build
+     on a small box can starve the SIP service the tool exists to protect.
+
+   If the release cannot be downloaded for any reason other than not existing, the
+   installer stops; it does not fall back to another source.
 4. **Compiles the XDP program** against this kernel's BTF, into
    `/usr/local/lib/tfps/tfps_xdp.o`.
 5. **Installs** `tfps` and `tfps_ctl` into `/usr/local/bin`, the unit into
@@ -49,6 +54,12 @@ notices. Nothing in the installer changes your SIP service, your firewall or you
 The whole script is [`packaging/install.sh`](packaging/install.sh). The URL above serves a
 short bootstrap that fetches it and runs it as root, so that reading one file tells you
 everything the one-liner does.
+
+**What the checksum covers.** It detects a corrupted or truncated download. It is published
+in the same release as the tarball, so it does not protect against a tampered release:
+whoever can replace one can replace the other. Releases are not signed. If you need more,
+obtain the SHA-256 through a channel you trust and pass it as `TFPS_SHA256`; the installer
+then refuses a release or tarball that does not match it.
 
 ## Right after installing
 
@@ -104,21 +115,32 @@ It listens on `127.0.0.1:9061` and accepts only `127.0.0.1` unless `allow_from` 
 ## Pinning a version
 
 ```sh
-curl -fsSL https://tfps.co/install.sh | TFPS_VERSION=v0.3.1 sh
+curl -fsSL https://raw.githubusercontent.com/connexcs/tfps/master/docs/install.sh | TFPS_VERSION=<tag> sh
 ```
 
-`TFPS_VERSION` is a tag from the [releases page](https://github.com/sippulse/tfps/releases).
-The default is `latest`.
+`TFPS_VERSION` is a tag from the [releases page](https://github.com/connexcs/tfps/releases).
+The default is `latest`. A tag pins the installer script as well as the binaries; `latest`
+runs the script from `master`.
+
+Tags up to v0.3.5 cannot be pinned this way: the installer in them downloads from the
+upstream project, so the one-liner refuses it. Install those by URL instead:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/connexcs/tfps/master/docs/install.sh | TFPS_TARBALL=https://github.com/connexcs/tfps/releases/download/v0.3.5/tfps-x86_64-linux-musl.tar.gz sh
+```
 
 ## Installing from a tarball you already have
 
 For hosts without Internet access, or when you build on one machine and install on many:
 
 ```sh
-curl -fsSL https://tfps.co/install.sh | TFPS_TARBALL=/root/tfps-x86_64-linux-musl.tar.gz sh
+curl -fsSL https://raw.githubusercontent.com/connexcs/tfps/master/docs/install.sh | TFPS_TARBALL=/root/tfps-x86_64-linux-musl.tar.gz sh
 ```
 
-`TFPS_TARBALL` may also be a URL. The tarball is the release artefact,
+`TFPS_TARBALL` may also be an `https://` URL (`http://` is refused). A URL needs a checksum:
+set `TFPS_SHA256` to the tarball's SHA-256, or the installer fetches `<URL>.sha256` and
+stops if there is none. For a local file, `TFPS_SHA256` is optional and checked when set.
+The tarball is the release artefact,
 `tfps-x86_64-linux-musl.tar.gz`, with this layout:
 
 ```
@@ -135,7 +157,7 @@ exactly that and is the reference.
 ## From a checkout
 
 ```sh
-git clone https://github.com/sippulse/tfps.git
+git clone https://github.com/connexcs/tfps.git
 cd tfps
 sudo ./packaging/install.sh
 ```
@@ -145,6 +167,10 @@ x86_64-unknown-linux-musl`), they are installed as they are; otherwise the scrip
 them first, which needs `musl-tools` (or the zig alternative in the README) and a Rust
 toolchain. When no toolchain is installed it fetches a temporary one into the script's own
 temp directory and removes it afterwards.
+
+The checkout must belong to root or to the user running `sudo`, and must not be writable by
+its group or by everyone, or the script refuses it. Where the default umask is `002`, a
+fresh clone is group-writable: run `chmod -R go-w .` in it first.
 
 ## Upgrading
 
@@ -183,12 +209,14 @@ Stopping the service removes the XDP program from the interface, so no block out
 - **enforcement INACTIVE in the startup report** — the daemon is running and observing but
   could not attach XDP. On some kernels `CAP_SYS_ADMIN` is required to load BPF; the unit
   grants it and says why. Check `journalctl -u tfps -b` for the exact error.
-- **`only N MB of memory is available`** — the host has no release to download from and
-  not enough memory for a source build. Build on another machine and use `TFPS_TARBALL`,
-  or set `TFPS_FORCE_BUILD=1` if you accept the risk to whatever else runs there.
+- **`only N MB of memory is available`** — a source build was asked for (a checkout without
+  binaries, or `TFPS_ALLOW_SOURCE=1`) and there is not enough memory for it. Build on
+  another machine and use `TFPS_TARBALL`, or set `TFPS_FORCE_BUILD=1` if you accept the risk
+  to whatever else runs there. `TFPS_FORCE_BUILD` only skips this memory check; it does not
+  allow the source fallback by itself.
 - **Checksum mismatch** — the download did not match the SHA-256 published with the
-  release. Nothing was installed. Run again; if it repeats, something between you and
-  GitHub is altering the file.
+  release, or the `TFPS_SHA256` you gave. Nothing was installed. Run again; if it repeats,
+  the download is being corrupted or altered on the way, or the expected value is wrong.
 
 ## Disclaimer
 

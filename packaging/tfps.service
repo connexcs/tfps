@@ -1,6 +1,6 @@
 [Unit]
 Description=TFPS - IRSF fraud prevention for SIP networks
-Documentation=https://github.com/sippulse/tfps
+Documentation=https://github.com/connexcs/tfps
 After=network-online.target
 Wants=network-online.target
 
