@@ -731,28 +731,20 @@ fn main() -> ExitCode {
     let hep_rx = match args.hep.as_ref().filter(|h| h.enabled) {
         None => None,
         Some(h) => {
-            if !h.listen.ip().is_loopback() {
+            // Without a key this is refused below, not warned about.
+            if !h.listen.ip().is_loopback() && h.auth_key.is_some() {
                 eprintln!(
-                    "WARNING: the HEP listener is on {}, not loopback. Any sender in \
-                     `allow_from` can get an address blocked{}.",
-                    h.listen,
-                    if h.auth_key.is_some() {
-                        ""
-                    } else {
-                        "; set `auth_key` too"
-                    }
+                    "WARNING: the HEP listener is on {}, not loopback. `auth_key` travels in \
+                     clear in every packet: anyone who can read that traffic can get an \
+                     address blocked.",
+                    h.listen
                 );
             }
             if h.transports.is_empty() {
                 eprintln!("WARNING: HEP `transports` is empty: every mirrored message is skipped");
             }
-            // Fail closed: a listener weaker than its configuration claims is
-            // worse than none, and this one is announced loudly.
-            let started = match h.problem() {
-                Some(p) => Err(std::io::Error::other(p)),
-                None => tfps::hep::spawn(h, Arc::clone(&hep_counters)),
-            };
-            match started {
+            // Fails closed: an unsafe configuration is refused, and announced loudly.
+            match tfps::hep::spawn(h, Arc::clone(&hep_counters)) {
                 Ok((rx, addr)) => {
                     say!(
                         "  HEP input         : UDP {addr}, from {:?}, transports {:?}{}",

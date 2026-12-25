@@ -199,7 +199,8 @@ pub struct Filter<'a> {
     pub auth_key: Option<&'a [u8]>,
     /// The receive time, in Unix seconds.
     pub now: u32,
-    /// A message captured more than this many seconds before `now` is stale.
+    /// A message captured more than this many seconds from `now`, before or
+    /// after, is stale.
     pub stale_secs: u32,
 }
 
@@ -218,7 +219,8 @@ pub enum Skip {
     Udp,
     /// Arrived over TCP, and TCP is not accepted.
     Tcp,
-    /// Captured too long ago: a replayed backlog must not block for old behaviour.
+    /// Captured too long ago, in the future, or at no stated time: a replayed
+    /// backlog must not block for old behaviour.
     Stale,
     /// A required chunk is missing (family, addresses, transport or payload).
     Incomplete,
@@ -280,10 +282,12 @@ pub fn classify<'a>(hep: &Hep<'a>, f: &Filter<'_>) -> Result<Message<'a>, Skip> 
         None => return Err(Skip::Incomplete),
         Some(_) => return Err(Skip::Proto),
     }
-    if let Some(ts) = hep.ts_secs {
-        if f.now.saturating_sub(ts) > f.stale_secs {
-            return Err(Skip::Stale);
-        }
+    // The capture time is required, and checked both ways: with none, or one in
+    // the future, a message could be replayed long after it was sent. OpenSIPS
+    // always sends it.
+    match hep.ts_secs {
+        Some(ts) if f.now.abs_diff(ts) <= f.stale_secs => {}
+        _ => return Err(Skip::Stale),
     }
     Ok(Message {
         src,
@@ -425,6 +429,7 @@ mod tests {
             chunk(2, &[IPPROTO_TCP]),
             chunk(3, &CLIENT.octets()),
             chunk(4, &SERVER.octets()),
+            chunk(9, &NOW.to_be_bytes()),
             chunk(19, b"node name"),
             chunk(200, &[]),
             chunk(11, &[PROTO_SIP]),
@@ -682,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_older_than_the_cutoff_is_stale() {
+    fn a_message_too_far_from_now_either_way_is_stale() {
         let at = |ts: u32| {
             sip(&Sip {
                 src: (CLIENT, 1),
@@ -703,9 +708,21 @@ mod tests {
             Err(Skip::Stale)
         );
         assert!(
-            classify(&parse(&at(NOW + 30)).unwrap(), &f).is_ok(),
-            "a sender clock ahead is not a replay"
+            classify(&parse(&at(NOW + 5)).unwrap(), &f).is_ok(),
+            "a sender clock slightly ahead is fine"
         );
+        for ts in [NOW + 6, u32::MAX] {
+            assert_eq!(classify(&parse(&at(ts)).unwrap(), &f), Err(Skip::Stale));
+        }
+    }
+
+    #[test]
+    fn a_message_without_a_timestamp_is_stale() {
+        let bytes = message(b"x");
+        let mut h = parse(&bytes).unwrap();
+        assert!(classify(&h, &filter()).is_ok());
+        h.ts_secs = None;
+        assert_eq!(classify(&h, &filter()), Err(Skip::Stale));
     }
 
     /// Synthetic fixtures, built to the HEP3 layout OpenSIPS `proto_hep` sends with

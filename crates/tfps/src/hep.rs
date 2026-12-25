@@ -30,8 +30,9 @@ pub const QUEUE: usize = 4096;
 /// about 256 MiB; this caps it at 16 MiB, whichever limit is reached first.
 pub const QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
-/// A message captured more than this many seconds before it arrived is stale: a
-/// replayed backlog must not trigger blocks for behaviour that is over.
+/// A message whose capture time is more than this many seconds from the time it
+/// arrived, before or after, is stale: a replayed backlog must not trigger blocks
+/// for behaviour that is over.
 pub const STALE_SECS: u32 = 5;
 
 /// One mirrored SIP message, for the main loop.
@@ -43,19 +44,16 @@ pub struct Delivered {
     pub dst_port: Option<u16>,
     pub transport: Transport,
     pub payload: Vec<u8>,
-    /// The datagram itself cannot have been forged: it came from a loopback
-    /// address, which the network cannot fake, or it carried the configured
-    /// `auth_key`. Only then is the transport it claims believed.
-    pub proven: bool,
 }
 
 impl Delivered {
     /// Whether the message's source address could have been forged, for
-    /// `--no-enforce-one-way`. A TCP transport says the handshake proved it, but
-    /// that is the HEP sender's claim, believed only from a sender that is
-    /// itself [`proven`](Self::proven).
+    /// `--no-enforce-one-way`. A TCP transport says the handshake proved it. That
+    /// is the HEP sender's claim, but every sender that gets this far is trusted
+    /// to make it: [`spawn`] refuses a listener that would take HEP from beyond
+    /// loopback without an `auth_key`.
     pub fn spoofable(&self) -> bool {
-        self.transport.spoofable() || !self.proven
+        self.transport.spoofable()
     }
 }
 
@@ -163,9 +161,6 @@ pub fn handle(
             dst_port: m.dst_port,
             transport: m.transport,
             payload: m.payload.to_vec(),
-            // `classify` has already refused a packet without the key when one
-            // is configured, so a configured key means this one carried it.
-            proven: sender_v4.is_some_and(|ip| ip.is_loopback()) || s.auth_key.is_some(),
         }),
         Err(skip) => {
             Counters::bump(match skip {
@@ -337,10 +332,17 @@ impl Inbox {
     }
 }
 
-/// Binds the listener and starts its thread. A bind failure is returned, so the
-/// daemon can say so at startup instead of running without the input it was
-/// configured to have.
+/// Binds the listener and starts its thread. A failure is returned, so the daemon
+/// can say so at startup instead of running without the input it was configured to
+/// have.
+///
+/// Fails closed on a configuration with a [`problem`](HepConfig::problem), before
+/// binding anything: a listener weaker than its configuration claims is worse than
+/// none. This is what lets the rest of the daemon believe what the listener delivers.
 pub fn spawn(c: &HepConfig, counters: Arc<Counters>) -> std::io::Result<(Inbox, SocketAddr)> {
+    if let Some(p) = c.problem() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, p));
+    }
     let sock = UdpSocket::bind(c.listen)?;
     let local = sock.local_addr()?;
     let settings = Settings::from_config(c);
@@ -486,12 +488,23 @@ mod tests {
             &c
         )
         .is_none());
+        assert!(
+            handle(
+                &packet(IPPROTO_TCP, NOW + 60, None),
+                lo,
+                &settings(),
+                NOW,
+                &c
+            )
+            .is_none(),
+            "a future timestamp is counted as stale too"
+        );
         assert!(handle(b"HEP3\x00\x05", lo, &settings(), NOW, &c).is_none());
         assert_eq!(count(&c, "hep_bad_auth"), 1);
         assert_eq!(count(&c, "hep_skipped_udp"), 1);
-        assert_eq!(count(&c, "hep_stale"), 1);
+        assert_eq!(count(&c, "hep_stale"), 2);
         assert_eq!(count(&c, "hep_malformed"), 1);
-        assert_eq!(count(&c, "hep_received"), 5);
+        assert_eq!(count(&c, "hep_received"), 6);
     }
 
     #[test]
@@ -535,7 +548,6 @@ mod tests {
             dst_port: None,
             transport: Transport::Tcp,
             payload: vec![b'x'; 60_000],
-            proven: true,
         };
         let fits = QUEUE_BYTES / big.payload.len();
         for _ in 0..fits + 10 {
@@ -598,34 +610,42 @@ mod tests {
         assert_eq!(c.uncovered(SILENCE_SECS * 10), 0);
     }
 
-    /// The transport is believed only from a sender that cannot be forged: a
-    /// loopback address, or one that carried the configured key.
+    /// A sender beyond loopback reaches the engine only with the key, so the
+    /// transport every delivered message claims can be believed.
     #[test]
     fn tcp_evidence_is_trusted_only_from_a_proven_sender() {
         let c = Counters::default();
         let remote: SocketAddr = "10.0.0.3:40000".parse().unwrap();
-        let open = Settings {
+        let open = HepConfig {
+            enabled: true,
+            listen: "127.0.0.1:0".parse().unwrap(),
             allow_from: vec![Ipv4Addr::LOCALHOST, Ipv4Addr::new(10, 0, 0, 3)],
-            ..settings()
+            ..HepConfig::default()
         };
-        let keyed = Settings {
-            auth_key: Some(b"s3cret".to_vec()),
-            ..open.clone()
-        };
+        let refused = spawn(&open, Arc::new(Counters::default()))
+            .err()
+            .expect("a remote sender without a key: the listener does not start");
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+
+        let keyed = Settings::from_config(&HepConfig {
+            auth_key: Some("s3cret".to_string()),
+            ..open
+        });
         let tcp = |key| packet(IPPROTO_TCP, NOW, key);
-        for (what, sender, s, key, spoofable) in [
-            ("loopback, no key", loopback(), &open, None, false),
-            ("remote, no key", remote, &open, None, true),
-            ("remote, with key", remote, &keyed, Some("s3cret"), false),
+        assert!(handle(&tcp(None), remote, &keyed, NOW, &c).is_none());
+        assert_eq!(count(&c, "hep_bad_auth"), 1);
+        for (what, sender, s, key) in [
+            ("loopback, no key", loopback(), &settings(), None),
+            ("remote, with key", remote, &keyed, Some("s3cret")),
         ] {
             let m = handle(&tcp(key), sender, s, NOW, &c).expect(what);
             assert_eq!(m.transport, Transport::Tcp, "{what}");
-            assert_eq!(m.spoofable(), spoofable, "{what}");
+            assert!(!m.spoofable(), "{what}");
         }
         // UDP is spoofable whoever sends it.
         let udp_ok = Settings {
             udp: true,
-            ..open.clone()
+            ..settings()
         };
         let m = handle(
             &packet(IPPROTO_UDP, NOW, None),
@@ -636,6 +656,26 @@ mod tests {
         )
         .unwrap();
         assert!(m.spoofable());
+    }
+
+    /// The refusal is in the listener itself, not only in the setting's check:
+    /// nothing is bound for a non-loopback `listen` without a key.
+    #[test]
+    fn a_listener_beyond_loopback_starts_only_with_a_key() {
+        let open = HepConfig {
+            enabled: true,
+            listen: "0.0.0.0:0".parse().unwrap(),
+            ..HepConfig::default()
+        };
+        let refused = spawn(&open, Arc::new(Counters::default()))
+            .err()
+            .expect("refused without a key");
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+        let keyed = HepConfig {
+            auth_key: Some("s3cret".to_string()),
+            ..open
+        };
+        assert!(spawn(&keyed, Arc::new(Counters::default())).is_ok());
     }
 
     /// The real socket: bind, send from loopback, receive on the channel.
