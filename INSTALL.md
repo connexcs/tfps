@@ -115,12 +115,17 @@ It listens on `127.0.0.1:9061` and accepts only `127.0.0.1` unless `allow_from` 
 ## Pinning a version
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/connexcs/tfps/master/docs/install.sh | TFPS_VERSION=<tag> sh
+curl -fsSL https://raw.githubusercontent.com/connexcs/tfps/<tag>/docs/install.sh | TFPS_VERSION=<tag> sh
 ```
 
 `TFPS_VERSION` is a tag from the [releases page](https://github.com/connexcs/tfps/releases).
 The default is `latest`. A tag pins the installer script as well as the binaries; `latest`
 runs the script from `master`.
+
+Put the tag in the URL as well, as above. The script at that URL is the first thing that
+runs, and it is what reads `TFPS_VERSION`: taken from `master` it is whatever `master` holds
+that day, taken from the tag it cannot change. Tags up to v0.3.5 have no such script; for
+those see the message the installer prints.
 
 Tags up to v0.3.5 cannot be pinned this way: the installer in them downloads from the
 upstream project, so the one-liner refuses it. Install those by URL instead:

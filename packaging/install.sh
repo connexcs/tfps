@@ -160,6 +160,29 @@ require_trusted_checkout() {
         || die "cannot check the files in $1"
     [ -z "$bad" ] || die "$bad is writable by its group or by everyone, or belongs to another user; refusing to install from this checkout.
            If you trust what is in the checkout:  chmod -R go-w '$1'"
+    # A link is followed by the build, so what it points at must be inside the checkout,
+    # where the scan above has already looked at it.
+    real=$(readlink -f -- "$1") || die "cannot resolve $1"
+    find "$1" -type l -print > "$TMP/links" || die "cannot check the links in $1"
+    while IFS= read -r l; do
+        t=$(readlink -f -- "$l") || die "cannot resolve the link $l"
+        case "$t" in
+            "$real"/*) ;;
+            *) die "$l is a link to $t, outside the checkout; refusing to install from this checkout" ;;
+        esac
+    done < "$TMP/links"
+    # Whoever can write a directory above the checkout can swap the checkout itself.
+    # A sticky directory such as /tmp only lets an owner rename, so it passes.
+    d=$(dirname -- "$real")
+    while :; do
+        owner=$(stat -c %u -- "$d") || die "cannot check who owns $d"
+        [ "$owner" = 0 ] || [ "$owner" = "${SUDO_UID:-0}" ] \
+            || die "$d, above the checkout, belongs to uid $owner; refusing to install from $1"
+        [ -z "$(find "$d" -prune \( -perm -020 -o -perm -002 \) ! -perm -1000)" ] \
+            || die "$d, above the checkout, is writable by its group or by everyone; refusing to install from $1"
+        [ "$d" = / ] && break
+        d=$(dirname -- "$d")
+    done
 }
 
 unpack_tarball() {

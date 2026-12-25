@@ -9,6 +9,8 @@
 #
 # With TFPS_VERSION=<tag> the installer comes from that tag, so pinning a version also pins
 # the script that runs as root. Only `latest`, the default, takes it from master.
+# This file is not pinned by that: to pin it too, fetch it from the tag instead of master
+# (.../connexcs/tfps/<tag>/docs/install.sh).
 set -eu
 
 REPO="connexcs/tfps"
