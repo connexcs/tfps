@@ -18,7 +18,7 @@ ureq = { version = "3.4.0", default-features = false, features = ["rustls", "jso
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 httparse = "1.10.1"
-rustix = { version = "1", default-features = false, features = ["std", "event", "time"] }
+rustix = { version = "1", default-features = false, features = ["std", "event", "fs", "process", "time"] }
 hmac = "0.13"
 sha2 = "0.11"
 

@@ -552,10 +552,11 @@ packet, and userspace does not yet forge one, so the source is simply dropped.
 
 ### The map, and two endianness conventions
 
-`crates/tfps/src/xdp.rs:186`. TFPS prefers a drop map already pinned by another product
-(`/sys/fs/bpf/sipvault/drop_ips`) and only loads its own program when there is none —
-because **one interface holds one XDP program**, and detaching whatever is already there
-would break someone's protection in production.
+`crates/tfps/src/xdp.rs`, `Enforcer::attach`. TFPS loads its own program unless the operator
+names a drop map another product has pinned (`drop_map` / `--drop-map`, for example
+`/sys/fs/bpf/sipvault/drop_ips`). That mode exists because **one interface holds one XDP
+program**, and detaching whatever is already there would break someone's protection in
+production. A pin nobody named is reported and ignored.
 
 | backend | key encoding | source |
 |---|---|---|

@@ -18,6 +18,7 @@ pub mod hep;
 pub mod hep_forward;
 pub mod hooks;
 pub mod manual_log;
+pub mod secret_file;
 pub mod state;
 pub mod store;
 pub mod xdp;

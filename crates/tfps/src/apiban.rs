@@ -164,25 +164,30 @@ fn received(status: u16, body: &str) -> Result<Batch, String> {
 /// An HTTP agent whose DNS does not go through the C library (see `fetch`), with
 /// `timeout` over each whole call, and statuses returned rather than raised.
 pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
-    with_resolver(timeout, MuslSafeResolver)
+    with_resolver(timeout, 10, MuslSafeResolver)
 }
 
 /// The webhook sender's agent: the same, but its resolver also reads
 /// `/etc/hosts` and falls back to IPv6 ([`HookResolver`]). A webhook URL names
 /// whatever host the operator chose, often a local or internal one, where the
 /// APIBAN resolver, built for one public IPv4 host, would not find it.
+///
+/// It follows no redirect: events go to the URL the operator wrote and nowhere
+/// that URL's host chooses. A 3xx is returned as the answer, so it is a failure.
 pub(crate) fn hook_agent(timeout: Duration) -> ureq::Agent {
-    with_resolver(timeout, HookResolver)
+    with_resolver(timeout, 0, HookResolver)
 }
 
 fn with_resolver(
     timeout: Duration,
+    max_redirects: u32,
     resolver: impl ureq::unversioned::resolver::Resolver + 'static,
 ) -> ureq::Agent {
     ureq::Agent::with_parts(
         ureq::config::Config::builder()
             .timeout_global(Some(timeout))
             .http_status_as_error(false)
+            .max_redirects(max_redirects)
             .build(),
         ureq::unversioned::transport::DefaultConnector::default(),
         resolver,

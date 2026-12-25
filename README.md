@@ -378,6 +378,27 @@ quietly ignored would make you believe you enabled APIBAN when you did not. Malf
 and an invalid peer IP become startup alarms too. (Renamed fields keep an alias, so a config
 from an earlier version still loads rather than silently reverting to defaults.)
 
+The file should be readable by root only (`chmod 600`): when it holds `apiban_key` or
+`hep.auth_key` and other users can read it, a `WARNING` says so at startup.
+
+The service may write only under `/var/lib/tfps` and `/run/tfps` (`ProtectSystem=strict` in
+`tfps.service`). If `db` or `manual_log_dir` is somewhere else, allow that directory with
+`systemctl edit tfps`:
+
+```ini
+[Service]
+ReadWritePaths=/srv/tfps
+```
+
+### `drop_map` — enforcing through another product's XDP program
+
+One interface holds one XDP program. If another product already runs one and pins its drop
+map (a `hash<u32,u64>`), set `"drop_map": "/sys/fs/bpf/…"` (or `--drop-map`) and TFPS writes
+its blocks into that map instead of loading its own program. This is **opt-in**: a pinned map
+that merely exists is ignored, with one line in the journal saying so, because a pin does not
+prove that anything enforces through it. Blocks written to a shared map belong to that map:
+they stay in it, until they expire, after TFPS stops.
+
 ### `peers` — the dial plan per PBX
 
 Declaring beats learning because it holds on that peer's **very first** call instead of
@@ -586,7 +607,10 @@ enforcement, and a bug in it cannot take the packet path down with it.
 loopback, need no entry). `allow_remote` must be `true` to listen on anything but loopback.
 `token_file` is optional: when set, every route but `/v1/health` needs
 `Authorization: Bearer <token>`, and the file must be readable by its owner only
-(`install -m 600 /dev/null /etc/tfps/api-token`, then write a long random token into it).
+(`install -m 600 /dev/null /etc/tfps/api-token`, then write a long random token into it) and
+belong to root or the user `serve` runs as. It is **required** to accept unbans beyond
+loopback: with `allow_remote` and `allow_unban` both on and no `token_file`, `serve` refuses
+to start.
 
 then start the unit the installer put in place but did not enable:
 
@@ -616,14 +640,19 @@ services, so the API can be stopped or upgraded without touching enforcement.
 Every document is exactly what the matching `tfps_ctl … --json` prints, and keeps its
 null-not-zero rule: an unreadable database is `null`, never `0`. Errors are
 `{"error":"…"}` with 400 (bad input), 401 (token missing or wrong), 403 (unban off, a
-request from a web page, or a `Host` not on the list), 404, 405, 408 (request not received
-within 10 s), 411, 413 (body over 64 KiB), 415 (not `application/json`), or 503 (tfps not
-running, enforcement inactive, the block map or database unreadable, or another full listing
-in progress). `/v1/unban` answers with one `unban --json` document per address:
+request from a web page, or a `Host` not on the list), 404, 405, 408 (request line and headers
+not received within 2 s, or the whole request within 10 s), 411, 413 (body over 64 KiB), 415
+(not `application/json`), 429 (too many connections from one address), or 503 (tfps not
+running, enforcement inactive, the block map or database unreadable, every worker busy, or
+another full listing in progress). `/v1/unban` answers with one `unban --json` document per address:
 **200** when every address was lifted, **422** when any was not blocked, **500** with
 `{"error":…,"results":[…]}` if the kernel failed part-way. At most 256 addresses per
 request; `source` defaults to `http`, and every unban lands in the same
-`manual_actions-YYYYMM.jsonl` record as one from the command line.
+`manual_actions-YYYYMM.jsonl` record as one from the command line. `source` is the caller's
+own word, so the record also carries `http_peer`, the address the request came from (behind a
+reverse proxy, the proxy's), which the server sets and the command line never has; and
+`operator`, the command line's default, is refused as a `source` with 400. Every
+`POST /v1/unban`, refused ones included, also writes one line to the journal.
 
 `/metrics` reports counts and never an address. From the kernel: the XDP counters
 (`tfps_xdp_seen_total`, `tfps_xdp_dropped_total`, `tfps_xdp_expired_total`), the number of
@@ -691,7 +720,8 @@ To try it without a running daemon: `cargo run -p tfps --example dashboard_demo`
 ### Security model — read this before exposing it
 
 - **Loopback by default.** Listening on any other address needs `"allow_remote": true`;
-  without it `serve` refuses to start. With it, `serve` still logs a `WARNING` at startup.
+  without it `serve` refuses to start. With it, `serve` still logs a `WARNING` at startup,
+  and accepting unbans there needs a `token_file` too.
 - **`Host` is checked.** A request must name the listen address, `localhost` (on loopback)
   or a name in `hosts`; anything else gets 403. That stops a web page that rebinds its own
   name to this address (DNS rebinding) from reading the API.
@@ -706,9 +736,13 @@ To try it without a running daemon: `cargo run -p tfps --example dashboard_demo`
 - **Strict, bounded HTTP.** Requests are parsed by `httparse`; line endings other than
   CRLF, any `Transfer-Encoding`, and a repeated `Content-Length` or `Host` are refused, so a
   proxy and this server cannot read one request two ways. Four worker threads and a short
-  queue (a full one answers 503); reading a request and writing its response each have a
-  10-second deadline, so a slow client cannot hold a worker; an 8 KiB request head, a 64 KiB
-  body, one request per connection. Full `/v1/blocks` listings are streamed and take turns,
+  queue of 16 (a full one answers 503); an 8 KiB request head, a 64 KiB body, one request per
+  connection. A slow client can hold a worker, but not for long: 2 seconds to send the request
+  line and headers, 10 for the whole request, and 10 more to take the response. One address
+  may have 8 connections open or queued at once (more get 429), and one that waited in the
+  queue for over 10 seconds is answered 503 instead of served. So one address cannot fill the
+  queue, but it can still slow the API down for others, and several addresses together can
+  keep it busy: firewall the port, or let a reverse proxy absorb them. Full `/v1/blocks` listings are streamed and take turns,
   which keeps a full map (65,536 entries) at about 41 MB peak.
 - **Reduced privileges.** `tfps-api.service` keeps only `CAP_BPF` and `CAP_SYS_ADMIN`
   (opening the daemon's map by id), not the daemon's capture and attach capabilities, with
@@ -772,7 +806,9 @@ of a block. `host` is this machine's name.
 **Delivery.** Each URL has its own worker and a queue of 1,000 events, so a slow or dead
 endpoint delays no other. A URL's host is looked up in `/etc/hosts` first, then in DNS (A
 records, or AAAA when there are none); IPv4 addresses are tried before IPv6. An event is POSTed with a 5-second timeout and retried after 1, 2 and
-4 seconds; then it is dropped and counted. `/metrics` exports
+4 seconds; then it is dropped and counted. A redirect is not followed: it counts as a failure,
+so give the final URL. The journal names a failing webhook by its position in `hooks`
+(from 0), scheme and host only, since the rest of a URL often holds the receiver's secret. `/metrics` exports
 `tfps_hook_deliveries_total{url_index,result="delivered|failed|queue_full"}`. Where reading
 stopped is kept in `/var/lib/tfps/hooks.cursor`, saved only when every queued event has been
 delivered or given up on, so a restart never skips what was written meanwhile; events still
@@ -965,7 +1001,7 @@ runs is printed as `reason=unrecorded`, because the daemon did not place it; one
 re-applies at startup (`reapply_manual_bans`) is printed as `reason=manual`.
 `tfps_ctl dropped` explains every source the way `tfps_ctl banned --why` does, manual bans
 included.
-Under another product's shared drop map there is no ring buffer, and the startup banner
+Under another product's shared drop map (`drop_map`) there is no ring buffer, and the startup banner
 says `dropped traffic : NOT observable` rather than reporting nothing.
 
 Silence is an alarm, not normality: TFPS complains when it stops seeing traffic, when there

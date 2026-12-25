@@ -462,9 +462,10 @@ fn manual_bans(
             ts: now_wall,
             verb: tfps::manual_log::ManualVerb::Ban,
             ip: *ip,
-            source: source.unwrap_or("operator").to_string(),
+            source: source.unwrap_or(tfps::manual_log::CLI_SOURCE).to_string(),
             reason: reason.map(str::to_string),
             expires: ban_expires(now_wall, ttl),
+            http_peer: None,
         })
         .collect()
 }
@@ -638,6 +639,7 @@ fn unban(args: &Args) -> Result<(), String> {
         target,
         args.source.as_deref(),
         args.reason.as_deref(),
+        None,
     )?;
     // `--all` has only ever reported once every removal succeeded. The address
     // form reports each address it handled, so on a kernel failure part-way
@@ -1322,7 +1324,13 @@ fn serve(args: &Args) -> Result<(), String> {
     };
     let bad = tfps::config::bad_hooks(&hooks);
     if !bad.is_empty() {
-        return Err(format!("hooks must be http:// or https:// URLs: {bad:?}"));
+        // By position, never the URL itself: it may hold the receiver's secret.
+        let at: Vec<usize> = (0..hooks.len())
+            .filter(|&i| bad.contains(&hooks[i].as_str()))
+            .collect();
+        return Err(format!(
+            "hooks must be http:// or https:// URLs; check these entries, counting from 0: {at:?}"
+        ));
     }
     let api = serve_settings(&http, args.listen, args.allow_unban)?;
     if api.is_none() && hooks.is_empty() {
@@ -1358,7 +1366,7 @@ fn serve(args: &Args) -> Result<(), String> {
     };
     let listener =
         std::net::TcpListener::bind(listen).map_err(|e| format!("listening on {listen}: {e}"))?;
-    if let Some(w) = tfps::api::bind_warning(listen, opts.allow_unban) {
+    if let Some(w) = tfps::api::bind_warning(listen, opts.allow_unban, opts.token.is_some()) {
         eprintln!("{w}");
     }
     eprintln!(
@@ -1403,8 +1411,8 @@ fn serve_ctx(args: &Args, config_db: Option<PathBuf>) -> Ctx {
 /// turns the API on by itself, so `enabled` stays the one switch.
 ///
 /// Refuses to start rather than run exposed by mistake: a non-loopback address
-/// needs `allow_remote`, and a token file must hold a token and be readable by
-/// its owner only.
+/// needs `allow_remote`, and a token as well when it accepts unbans; and a token
+/// file must hold a token and be readable by its owner only.
 fn serve_settings(
     http: &tfps::config::HttpConfig,
     listen: Option<std::net::SocketAddrV4>,
@@ -1421,10 +1429,18 @@ fn serve_settings(
         ));
     }
     let token = http.token_file.as_deref().map(read_token).transpose()?;
+    let allow_unban = allow_unban || http.allow_unban;
+    if !listen.ip().is_loopback() && allow_unban && token.is_none() {
+        return Err(format!(
+            "listening on {listen} with unban on and no token would let anyone who can reach \
+             it lift blocks; set \"token_file\" in the http section, or turn off \
+             \"allow_unban\" (and --allow-unban)"
+        ));
+    }
     Ok(Some((
         listen,
         tfps::api::Options::new(
-            allow_unban || http.allow_unban,
+            allow_unban,
             tfps::api::allowed_hosts(listen, &http.hosts),
             token,
         ),
@@ -1432,20 +1448,12 @@ fn serve_settings(
 }
 
 /// The bearer token in `path`: its first line, trimmed. Refused when the file
-/// is empty or readable by anyone but its owner, since anyone who can read it
+/// is empty, is readable by anyone but its owner, or belongs to a user other than
+/// this one or root (`tfps::secret_file`), since anyone who can read or replace it
 /// can use the API.
 fn read_token(path: &Path) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("token_file {}: {e}", path.display()))?;
-    if meta.permissions().mode() & 0o077 != 0 {
-        return Err(format!(
-            "token_file {} is readable by others; chmod 600 it",
-            path.display()
-        ));
-    }
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("token_file {}: {e}", path.display()))?;
+    let raw = tfps::secret_file::read(path).map_err(|e| format!("token_file {e}"))?;
+    let text = String::from_utf8(raw).map_err(|e| format!("token_file {}: {e}", path.display()))?;
     let token = text.lines().next().unwrap_or("").trim();
     if token.is_empty() {
         return Err(format!("token_file {} is empty", path.display()));
@@ -2192,6 +2200,37 @@ mod tests {
         );
     }
 
+    /// Reading remotely without a token stays a warning; lifting blocks does not.
+    #[test]
+    fn unban_beyond_loopback_needs_a_token() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut http = tfps::config::HttpConfig {
+            enabled: true,
+            allow_remote: true,
+            ..Default::default()
+        };
+        let remote = "192.0.2.1:9060".parse().unwrap();
+        assert!(serve_settings(&http, Some(remote), false).is_ok());
+        let e = serve_settings(&http, Some(remote), true).expect_err("the flag");
+        assert!(e.contains("token_file"), "says what to set: {e}");
+        http.allow_unban = true;
+        assert!(
+            serve_settings(&http, Some(remote), false).is_err(),
+            "the file"
+        );
+        assert!(serve_settings(&http, None, false).is_ok(), "loopback");
+
+        let file = std::env::temp_dir().join(format!("tfps-ctl-remote-{}", std::process::id()));
+        std::fs::write(&file, "s3cret\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        http.token_file = Some(file.clone());
+        let (_, opts) = serve_settings(&http, Some(remote), false)
+            .unwrap()
+            .expect("on");
+        assert!(opts.allow_unban && opts.token.is_some());
+        let _ = std::fs::remove_file(&file);
+    }
+
     #[test]
     fn the_token_file_must_be_private_and_not_empty() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -2210,6 +2249,8 @@ mod tests {
         set("  \n", 0o600);
         assert!(read_token(&file).unwrap_err().contains("empty"));
         assert!(read_token(&dir.join("absent")).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_token(&dir).unwrap_err().contains("regular file"));
         let http = tfps::config::HttpConfig {
             enabled: true,
             token_file: Some(file.clone()),

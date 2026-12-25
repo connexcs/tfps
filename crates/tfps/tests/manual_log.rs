@@ -51,6 +51,7 @@ fn ban(ts: u32, ip: [u8; 4], source: &str, reason: Option<&str>) -> ManualAction
         source: source.to_string(),
         reason: reason.map(str::to_string),
         expires: Some(ts + 3600),
+        http_peer: None,
     }
 }
 
@@ -62,6 +63,7 @@ fn unban(ts: u32, ip: [u8; 4], source: &str) -> ManualAction {
         source: source.to_string(),
         reason: None,
         expires: None,
+        http_peer: None,
     }
 }
 

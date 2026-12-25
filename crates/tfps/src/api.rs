@@ -13,9 +13,10 @@
 //! bounded queue in front of them, read and write timeouts, a cap on the header
 //! block and on the body, and answers one request per connection.
 //!
-//! **There is no authentication.** Anyone who can reach the listen address can read
-//! the blocks, and can lift them when `allow_unban` is on. What this module does
-//! enforce costs nothing and stops a web page in a local browser from acting on the
+//! **Authentication is one optional bearer token** ([`Options::token`]), and there is
+//! no TLS. Without the token, anyone who can reach the listen address can read the
+//! blocks, and can lift them when `allow_unban` is on; `serve` refuses that last
+//! combination off loopback. What this module always enforces costs nothing and stops a web page in a local browser from acting on the
 //! API: any request carrying an `Origin` header is refused, and the one route that
 //! changes anything takes only `POST` with `Content-Type: application/json`.
 //!
@@ -23,9 +24,9 @@
 //! [`Response`] over a [`Backend`], so every rule here is testable without a
 //! socket, a kernel map, or a database.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,12 +42,20 @@ pub const WORKERS: usize = 4;
 /// Accepted connections waiting for a worker. Past this, a new connection gets a
 /// 503 straight away rather than an unbounded wait.
 pub const QUEUE: usize = 16;
+/// Connections one address may have at once, being served and queued together.
+/// Past this it gets a 429, so one address cannot fill the queue. A reverse proxy
+/// is one address: this leaves room for a browser's parallel requests through it.
+pub const MAX_PER_PEER: usize = 8;
 /// How long a single read or write on one connection may stall.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long reading a whole request may take, and separately how long writing
 /// its response may take: a deadline, not an inactivity timeout, so a client
 /// trickling a byte at a time cannot hold a worker for longer than this.
 pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// How long the request line and headers may take, out of [`REQUEST_DEADLINE`].
+/// They arrive in one packet from any real client, so a connection that sends
+/// nothing, or a byte at a time, gives its worker back sooner.
+pub const HEAD_DEADLINE: Duration = Duration::from_secs(2);
 /// Header lines in one request.
 pub const MAX_HEADERS: usize = 32;
 /// Full `/v1/blocks` listings in progress at once. A listing of a full map costs
@@ -88,11 +97,13 @@ pub trait Backend: Send + Sync {
         Vec::new()
     }
     /// Lift these already-validated addresses. `Err` means nothing was touched.
+    /// `source` is what the caller calls itself; `peer` is where it connected from.
     fn unban(
         &self,
         ips: &[String],
         source: &str,
         reason: Option<&str>,
+        peer: Option<IpAddr>,
     ) -> Result<UnbanOutcome, String>;
 }
 
@@ -133,8 +144,10 @@ impl Backend for CtlBackend {
         ips: &[String],
         source: &str,
         reason: Option<&str>,
+        peer: Option<IpAddr>,
     ) -> Result<UnbanOutcome, String> {
-        crate::ctl::unban_docs(&self.0, UnbanTarget::Addresses(ips), Some(source), reason)
+        let target = UnbanTarget::Addresses(ips);
+        crate::ctl::unban_docs(&self.0, target, Some(source), reason, peer)
     }
 }
 
@@ -151,6 +164,8 @@ pub struct Options {
     pub token: Option<String>,
     /// [`REQUEST_DEADLINE`], shortened by tests.
     pub deadline: Duration,
+    /// [`HEAD_DEADLINE`], shortened by tests.
+    pub head_deadline: Duration,
 }
 
 impl Options {
@@ -160,6 +175,7 @@ impl Options {
             hosts,
             token,
             deadline: REQUEST_DEADLINE,
+            head_deadline: HEAD_DEADLINE,
         }
     }
 }
@@ -186,6 +202,9 @@ pub struct Request {
     pub query: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// The address the connection came from, set by the server and never read
+    /// from the request. Behind a reverse proxy it is the proxy's.
+    pub peer: Option<IpAddr>,
 }
 
 impl Request {
@@ -338,6 +357,7 @@ fn reason_phrase(status: u16) -> &'static str {
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         422 => "Unprocessable Content",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -394,19 +414,24 @@ fn bad_line_ending(head: &[u8]) -> bool {
 }
 
 /// Reads one request through `httparse`, refusing anything past the limits
-/// before it is buffered, and anything not read in full by `deadline`.
+/// before it is buffered, a head not read in full by `head_deadline`, and a body
+/// not read in full by `deadline`.
 ///
 /// On top of what `httparse` checks (the request line, header names against the
 /// token grammar), this refuses: line endings other than CRLF; any
 /// `Transfer-Encoding`; a `Content-Length` or `Host` given more than once; a
 /// `Content-Length` that is not plain digits. A client that asks for
 /// `100-continue` is told to go ahead once its headers are accepted.
-pub fn read_request<C: Conn>(c: &mut C, deadline: Instant) -> Result<Request, Response> {
+pub fn read_request<C: Conn>(
+    c: &mut C,
+    head_deadline: Instant,
+    deadline: Instant,
+) -> Result<Request, Response> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
-    let mut read_some = |c: &mut C, buf: &mut Vec<u8>| -> Result<(), Response> {
+    let mut read_some = |c: &mut C, buf: &mut Vec<u8>, by: Instant| -> Result<(), Response> {
         let left =
-            remaining(deadline).ok_or_else(|| Response::error(408, "the request took too long"))?;
+            remaining(by).ok_or_else(|| Response::error(408, "the request took too long"))?;
         c.limit(left).map_err(|e| io_error_response(&e))?;
         match c.read(&mut chunk) {
             Ok(0) => Err(Response::error(400, "the request ended early")),
@@ -433,7 +458,7 @@ pub fn read_request<C: Conn>(c: &mut C, deadline: Instant) -> Result<Request, Re
         if let Some(end) = end {
             break end;
         }
-        read_some(c, &mut buf)?;
+        read_some(c, &mut buf, head_deadline)?;
     };
 
     let mut slots = [httparse::EMPTY_HEADER; MAX_HEADERS];
@@ -468,6 +493,7 @@ pub fn read_request<C: Conn>(c: &mut C, deadline: Instant) -> Result<Request, Re
         query: query.to_string(),
         headers,
         body: Vec::new(),
+        peer: None,
     };
 
     let count = |name: &str| req.headers.iter().filter(|(n, _)| n == name).count();
@@ -511,7 +537,7 @@ pub fn read_request<C: Conn>(c: &mut C, deadline: Instant) -> Result<Request, Re
             let _ = c.flush();
         }
         while body.len() < length {
-            read_some(c, &mut body)?;
+            read_some(c, &mut body, deadline)?;
         }
         body.truncate(length);
         req.body = body;
@@ -640,16 +666,27 @@ impl Drop for Turn<'_> {
 /// Full listings in progress; see [`MAX_LISTINGS`].
 static LISTINGS: Gate = Gate::new(MAX_LISTINGS);
 
-/// Reads, routes and answers one connection, then lets it close. Reading the
-/// request and writing the response each get `opts.deadline`.
-pub fn handle_connection<C: Conn>(mut c: C, backend: &dyn Backend, opts: &Options) {
-    let deadline = Instant::now() + opts.deadline;
-    let req = match read_request(&mut c, deadline) {
-        Ok(req) => req,
+/// Reads, routes and answers one connection from `peer`, then lets it close.
+/// Reading the request and writing the response each get `opts.deadline`; the
+/// request's head gets `opts.head_deadline` of the first.
+pub fn handle_connection<C: Conn>(
+    mut c: C,
+    peer: Option<IpAddr>,
+    backend: &dyn Backend,
+    opts: &Options,
+) {
+    let start = Instant::now();
+    let deadline = start + opts.deadline;
+    let head_deadline = start + opts.head_deadline.min(opts.deadline);
+    let req = match read_request(&mut c, head_deadline, deadline) {
+        Ok(req) => Request { peer, ..req },
         Err(resp) => return write_response(&mut c, &resp, Instant::now() + opts.deadline),
     };
     // A full listing holds its turn while it is built and while it is written.
-    let _turn = if req.path == "/v1/blocks" && req.method == "GET" {
+    // Only a request that will be answered takes one: `route` refuses the rest
+    // at once, so a caller without the token cannot make a listing wait.
+    let listing = req.path == "/v1/blocks" && req.method == "GET";
+    let _turn = if listing && refusal(&req, opts).is_none() {
         match LISTINGS.enter(deadline) {
             Some(turn) => Some(turn),
             None => {
@@ -661,7 +698,39 @@ pub fn handle_connection<C: Conn>(mut c: C, backend: &dyn Backend, opts: &Option
         None
     };
     let response = route(&req, backend, opts);
+    if req.path == "/v1/unban" && req.method == "POST" {
+        eprintln!("{}", unban_line(&req, response.status));
+    }
     write_response(&mut c, &response, Instant::now() + opts.deadline);
+}
+
+/// The journal line for one `POST /v1/unban`: where it came from and what it got.
+///
+/// What the body asked for is named only once it has been accepted as valid (every
+/// address parsed, the source a plain name), so nothing a refused caller wrote
+/// reaches the journal.
+fn unban_line(req: &Request, status: u16) -> String {
+    const NAMED: usize = 16;
+    let from = req.peer.map_or("unknown".into(), |p| p.to_string());
+    let mut line = format!(
+        "tfps_ctl serve: HTTP unban from {from}: {status} {}",
+        reason_phrase(status)
+    );
+    if !matches!(status, 200 | 422 | 500 | 503) {
+        return line;
+    }
+    if let Ok(body) = serde_json::from_slice::<UnbanBody>(&req.body) {
+        line.push_str(&format!(
+            ", source={}, {} address(es): {}",
+            body.source.as_deref().unwrap_or(DEFAULT_SOURCE),
+            body.ips.len(),
+            body.ips[..body.ips.len().min(NAMED)].join(" ")
+        ));
+        if body.ips.len() > NAMED {
+            line.push_str(" ...");
+        }
+    }
+    line
 }
 
 /// Equal secrets, compared in time that does not depend on where they differ.
@@ -671,30 +740,29 @@ fn same_secret(a: &[u8], b: &[u8]) -> bool {
 
 // ---------------------------------------------------------------- routing
 
-/// Every rule the API applies, in order: refuse requests from web pages, refuse
-/// hosts it does not answer to, check the token, find the route, check its
-/// method and media type, then answer.
-pub fn route(req: &Request, backend: &dyn Backend, opts: &Options) -> Response {
+/// The answer to a request that may not use the API at all: one from a web page,
+/// one naming a host it does not answer to, or one without the token.
+fn refusal(req: &Request, opts: &Options) -> Option<Response> {
     // A browser adds `Origin` to every cross-origin request and to every POST.
     // Nothing that legitimately uses this API is a web page, so refusing it is
     // free, and it stops a page in a local browser from lifting a block.
     if req.header("origin").is_some() {
-        return Response::error(
+        return Some(Response::error(
             403,
             "requests from a web page (with an Origin header) are refused",
-        );
+        ));
     }
     // A page that rebinds its own name to this address sends that name as Host;
     // only the names this API is configured to answer to get through.
     match req.header("host") {
         Some(h) if opts.hosts.iter().any(|a| a.eq_ignore_ascii_case(h)) => {}
         Some(h) => {
-            return Response::error(
+            return Some(Response::error(
                 403,
                 &format!("Host {h:?} is not one this API answers to; see http.hosts"),
-            )
+            ))
         }
-        None => return Response::error(403, "a Host header is required"),
+        None => return Some(Response::error(403, "a Host header is required")),
     }
     if let Some(token) = &opts.token {
         let given = req
@@ -705,8 +773,18 @@ pub fn route(req: &Request, backend: &dyn Backend, opts: &Options) -> Response {
         let ok = given.is_some_and(|t| same_secret(t.as_bytes(), token.as_bytes()));
         let open = req.path == "/v1/health" || DASHBOARD_FILES.contains(&req.path.as_str());
         if !ok && !open {
-            return Response::unauthorized();
+            return Some(Response::unauthorized());
         }
+    }
+    None
+}
+
+/// Every rule the API applies, in order: refuse requests from web pages, refuse
+/// hosts it does not answer to, check the token, find the route, check its
+/// method and media type, then answer.
+pub fn route(req: &Request, backend: &dyn Backend, opts: &Options) -> Response {
+    if let Some(refused) = refusal(req, opts) {
+        return refused;
     }
     let get_only = |f: &dyn Fn() -> Response| {
         if req.method == "GET" {
@@ -884,12 +962,19 @@ fn unban(req: &Request, backend: &dyn Backend, opts: &Options) -> Response {
     if let Err(e) = crate::manual_log::check_source(source) {
         return Response::error(400, &e.replacen("--source", "source", 1));
     }
+    // The command line's own default: a record under it means root ran `tfps_ctl`.
+    if source.eq_ignore_ascii_case(crate::manual_log::CLI_SOURCE) {
+        return Response::error(
+            400,
+            &format!("source {source:?} is reserved for tfps_ctl; name the calling system"),
+        );
+    }
     if let Some(r) = body.reason.as_deref() {
         if let Err(e) = crate::manual_log::check_reason(r) {
             return Response::error(400, &e.replacen("--reason", "reason", 1));
         }
     }
-    match backend.unban(&body.ips, source, body.reason.as_deref()) {
+    match backend.unban(&body.ips, source, body.reason.as_deref(), req.peer) {
         Err(e) => Response::error(503, &e),
         Ok(out) => unban_response(&out),
     }
@@ -1114,8 +1199,8 @@ fn labels(pairs: &[(&str, &str)]) -> String {
 /// The startup warning for a listener other people can reach, or `None` on loopback.
 ///
 /// It is a warning and not a refusal: the reverse proxy that adds authentication
-/// may well be on another host.
-pub fn bind_warning(addr: SocketAddrV4, allow_unban: bool) -> Option<String> {
+/// or TLS may well be on another host. `has_token` is whether a bearer token is set.
+pub fn bind_warning(addr: SocketAddrV4, allow_unban: bool, has_token: bool) -> Option<String> {
     if addr.ip().is_loopback() {
         return None;
     }
@@ -1124,11 +1209,66 @@ pub fn bind_warning(addr: SocketAddrV4, allow_unban: bool) -> Option<String> {
     } else {
         "read every block"
     };
+    let risk = if has_token {
+        format!(
+            "It needs the token in token_file, but has no TLS: anyone who can see the \
+             traffic can copy the token and {what}. \
+             Put a reverse proxy with TLS in front of it, or firewall the port."
+        )
+    } else {
+        format!(
+            "It has no authentication: anyone who can reach it can {what}. Set token_file, \
+             put a reverse proxy with authentication in front of it, or firewall the port."
+        )
+    };
     Some(format!(
-        "WARNING: the HTTP API is listening on {addr}, which is not a loopback address. \
-         It has no authentication: anyone who can reach it can {what}. \
-         Put a reverse proxy with authentication in front of it, or firewall the port."
+        "WARNING: the HTTP API is listening on {addr}, which is not a loopback address. {risk}"
     ))
+}
+
+/// How many connections each address has open here; see [`MAX_PER_PEER`].
+#[derive(Default)]
+struct Peers(Mutex<HashMap<IpAddr, usize>>);
+
+/// One connection's place in [`Peers`], given back when dropped.
+struct PeerSlot(Arc<Peers>, IpAddr);
+
+impl Peers {
+    /// `None` when `ip` already has all the connections it may.
+    fn enter(self: &Arc<Self>, ip: IpAddr) -> Option<PeerSlot> {
+        let mut open = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let n = open.entry(ip).or_insert(0);
+        if *n >= MAX_PER_PEER {
+            return None;
+        }
+        *n += 1;
+        Some(PeerSlot(Arc::clone(self), ip))
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut open = self.0 .0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = open.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// An accepted connection waiting for a worker.
+struct Queued {
+    stream: TcpStream,
+    slot: PeerSlot,
+    since: Instant,
+}
+
+/// Answers a connection that will not be served, without waiting on it.
+fn turn_away(mut s: TcpStream, status: u16, message: &str) {
+    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = s.write_all(&Response::error(status, message).to_bytes());
 }
 
 /// Accepts connections forever, handing each to one of [`WORKERS`] threads.
@@ -1139,7 +1279,7 @@ pub fn serve(
     backend: Arc<dyn Backend>,
     opts: Options,
 ) -> std::io::Result<()> {
-    let (tx, rx) = sync_channel::<TcpStream>(QUEUE);
+    let (tx, rx) = sync_channel::<Queued>(QUEUE);
     let rx = Arc::new(Mutex::new(rx));
     let opts = Arc::new(opts);
     for _ in 0..WORKERS {
@@ -1148,9 +1288,10 @@ pub fn serve(
         let opts = Arc::clone(&opts);
         std::thread::spawn(move || worker(&rx, backend.as_ref(), &opts));
     }
-    for conn in listener.incoming() {
-        let stream = match conn {
-            Ok(s) => s,
+    let peers = Arc::new(Peers::default());
+    loop {
+        let (stream, ip) = match listener.accept() {
+            Ok((s, from)) => (s, from.ip()),
             // A client that went away between SYN and accept, or a transient
             // shortage of descriptors: neither is a reason to stop serving.
             Err(e) => {
@@ -1159,21 +1300,26 @@ pub fn serve(
                 continue;
             }
         };
-        match tx.try_send(stream) {
+        let Some(slot) = peers.enter(ip) else {
+            turn_away(stream, 429, "too many connections from this address");
+            continue;
+        };
+        let since = Instant::now();
+        match tx.try_send(Queued {
+            stream,
+            slot,
+            since,
+        }) {
             Ok(()) => {}
-            Err(TrySendError::Full(mut s)) => {
-                let _ = s.set_write_timeout(Some(IO_TIMEOUT));
-                let _ = s.write_all(&Response::error(503, "busy; try again").to_bytes());
-            }
+            Err(TrySendError::Full(q)) => turn_away(q.stream, 503, "busy; try again"),
             Err(TrySendError::Disconnected(_)) => {
                 return Err(std::io::Error::other("every worker has stopped"))
             }
         }
     }
-    Ok(())
 }
 
-fn worker(rx: &Mutex<Receiver<TcpStream>>, backend: &dyn Backend, opts: &Options) {
+fn worker(rx: &Mutex<Receiver<Queued>>, backend: &dyn Backend, opts: &Options) {
     loop {
         // The lock is held only while waiting for the next connection, never
         // while handling one. A poisoned lock means another worker panicked
@@ -1182,8 +1328,24 @@ fn worker(rx: &Mutex<Receiver<TcpStream>>, backend: &dyn Backend, opts: &Options
             Ok(guard) => guard.recv(),
             Err(poisoned) => poisoned.into_inner().recv(),
         };
-        let Ok(stream) = next else { return };
-        handle_connection(stream, backend, opts);
+        let Ok(queued) = next else { return };
+        serve_queued(queued, backend, opts);
+    }
+}
+
+/// Serves a connection taken from the queue, unless it waited there longer than
+/// `opts.deadline`: its client has most likely gone, and turning the stale ones
+/// away at once is what keeps the wait of those behind them short.
+fn serve_queued(q: Queued, backend: &dyn Backend, opts: &Options) {
+    let Queued {
+        stream,
+        slot,
+        since,
+    } = q;
+    if since.elapsed() > opts.deadline {
+        turn_away(stream, 503, "busy; try again");
+    } else {
+        handle_connection(stream, Some(slot.1), backend, opts);
     }
 }
 
@@ -1205,8 +1367,8 @@ mod tests {
         unbanned: Mutex<Vec<UnbanCall>>,
     }
 
-    /// `(addresses, source, reason)` of one `unban` call.
-    type UnbanCall = (Vec<String>, String, Option<String>);
+    /// `(addresses, source, reason, peer)` of one `unban` call.
+    type UnbanCall = (Vec<String>, String, Option<String>, Option<IpAddr>);
 
     fn up() -> Fake {
         Fake {
@@ -1328,6 +1490,7 @@ mod tests {
             ips: &[String],
             source: &str,
             reason: Option<&str>,
+            peer: Option<IpAddr>,
         ) -> Result<UnbanOutcome, String> {
             if !self.map {
                 return Err("opening the block map: not found".into());
@@ -1336,6 +1499,7 @@ mod tests {
                 ips.to_vec(),
                 source.to_string(),
                 reason.map(str::to_string),
+                peer,
             ));
             let mut docs = Vec::new();
             for ip in ips {
@@ -1524,6 +1688,7 @@ mod tests {
         read_request(
             &mut TestConn::new(raw),
             Instant::now() + Duration::from_secs(5),
+            Instant::now() + Duration::from_secs(5),
         )
     }
 
@@ -1596,7 +1761,8 @@ mod tests {
     fn expect_100_continue_is_answered_before_the_body_is_read() {
         let head = b"POST /v1/unban HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n";
         let mut c = TestConn::pieces(&[head, b"{}"]);
-        let r = read_request(&mut c, Instant::now() + Duration::from_secs(5)).expect("parses");
+        let by = Instant::now() + Duration::from_secs(5);
+        let r = read_request(&mut c, by, by).expect("parses");
         assert_eq!(r.body, b"{}");
         assert_eq!(c.written(), "HTTP/1.1 100 Continue\r\n\r\n");
     }
@@ -1660,7 +1826,8 @@ mod tests {
         let mut c = TestConn::pieces(&bytes);
         c.delay = Duration::from_millis(30);
         let start = Instant::now();
-        let e = read_request(&mut c, start + Duration::from_millis(300)).expect_err("cut off");
+        let by = start + Duration::from_millis(300);
+        let e = read_request(&mut c, by, by).expect_err("cut off");
         assert_eq!(e.status, 408);
         assert!(
             start.elapsed() < Duration::from_millis(600),
@@ -1669,10 +1836,42 @@ mod tests {
         );
     }
 
+    /// The head has a shorter deadline than the body: a client trickling its
+    /// headers is cut off by it, and one slow with its body only is not.
+    #[test]
+    fn the_head_has_a_shorter_deadline_than_the_body() {
+        let o = Options {
+            head_deadline: Duration::from_millis(200),
+            deadline: Duration::from_secs(20),
+            ..on()
+        };
+        let raw = "GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n";
+        let bytes: Vec<&[u8]> = raw.as_bytes().chunks(1).collect();
+        let mut c = TestConn::pieces(&bytes);
+        c.delay = Duration::from_millis(50);
+        let start = Instant::now();
+        handle_connection(&mut c, None, &up(), &o);
+        assert!(c.written().starts_with("HTTP/1.1 408 "), "{}", c.written());
+        assert!(start.elapsed() < Duration::from_secs(1), "cut off early");
+
+        let body = br#"{"ips":["203.0.113.1"]}"#;
+        let head = format!(
+            "POST /v1/unban HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut pieces: Vec<&[u8]> = vec![head.as_bytes()];
+        pieces.extend(body.chunks(4));
+        let mut c = TestConn::pieces(&pieces);
+        c.delay = Duration::from_millis(50);
+        handle_connection(&mut c, None, &up(), &o);
+        assert!(c.written().starts_with("HTTP/1.1 200 "), "{}", c.written());
+    }
+
     #[test]
     fn a_whole_connection_gets_one_complete_response_and_closes() {
         let mut c = TestConn::new("GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n");
-        handle_connection(&mut c, &up(), &off());
+        handle_connection(&mut c, None, &up(), &off());
         let text = c.written();
         let (head, body) = text.split_once("\r\n\r\n").expect("head and body");
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
@@ -1927,13 +2126,36 @@ mod tests {
     #[test]
     fn a_streamed_listing_sends_the_same_bytes_as_a_buffered_one() {
         let mut c = TestConn::new("GET /v1/blocks HTTP/1.1\r\nHost: x\r\n\r\n");
-        handle_connection(&mut c, &up(), &off());
+        handle_connection(&mut c, None, &up(), &off());
         let text = c.written();
         let (head, body) = text.split_once("\r\n\r\n").expect("head and body");
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
         assert!(!head.contains("Content-Length"), "{head}");
         assert!(head.contains("Connection: close"), "{head}");
         assert_eq!(body, to_json(&up().docs()));
+    }
+
+    /// A caller without the token is refused at once, while a listing is in
+    /// progress too: it never waits for, or takes, the only turn.
+    #[test]
+    fn a_listing_turn_is_only_for_an_authorised_request() {
+        let o = Options {
+            token: Some("s3cret".into()),
+            deadline: Duration::from_millis(300),
+            ..off()
+        };
+        let held = LISTINGS
+            .enter(Instant::now() + Duration::from_secs(10))
+            .expect("a turn");
+        let mut c = TestConn::new("GET /v1/blocks HTTP/1.1\r\nHost: x\r\n\r\n");
+        handle_connection(&mut c, None, &up(), &o);
+        assert!(c.written().starts_with("HTTP/1.1 401 "), "{}", c.written());
+        let mut c = TestConn::new(
+            "GET /v1/blocks HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n\r\n",
+        );
+        handle_connection(&mut c, None, &up(), &o);
+        assert!(c.written().starts_with("HTTP/1.1 503 "), "{}", c.written());
+        drop(held);
     }
 
     #[test]
@@ -2084,6 +2306,60 @@ mod tests {
         assert_eq!(
             (calls[1].1.as_str(), calls[1].2.as_deref()),
             ("panel", Some("customer asked"))
+        );
+    }
+
+    #[test]
+    fn unban_is_recorded_with_the_address_it_came_from() {
+        let fake = up();
+        let peer = "192.0.2.7".parse().unwrap();
+        let body = r#"{"ips":["203.0.113.1"],"source":"panel"}"#;
+        let mut c = TestConn::new(&format!(
+            "POST /v1/unban HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+             X-Forwarded-For: 198.51.100.1\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        handle_connection(&mut c, Some(peer), &fake, &on());
+        assert!(c.written().starts_with("HTTP/1.1 200 "), "{}", c.written());
+        assert_eq!(
+            fake.unbanned.lock().unwrap()[0].3,
+            Some(peer),
+            "the connection's own address, not one a header claims"
+        );
+    }
+
+    #[test]
+    fn an_http_caller_cannot_be_the_command_line_operator() {
+        let fake = up();
+        for name in ["operator", "Operator"] {
+            let body = format!(r#"{{"ips":["203.0.113.1"],"source":"{name}"}}"#);
+            let r = route(&post_unban(&body), &fake, &on());
+            assert_eq!(r.status, 400);
+            assert!(r.body.contains("reserved"), "{}", r.body);
+        }
+        assert!(fake.unbanned.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_journal_line_names_the_peer_and_quotes_only_accepted_bodies() {
+        let mut req = post_unban(r#"{"ips":["203.0.113.1","203.0.113.2"],"source":"panel"}"#);
+        req.peer = Some("192.0.2.7".parse().unwrap());
+        assert_eq!(
+            unban_line(&req, 200),
+            "tfps_ctl serve: HTTP unban from 192.0.2.7: 200 OK, source=panel, \
+             2 address(es): 203.0.113.1 203.0.113.2"
+        );
+        req.body = br#"{"ips":["x\nforged line"]}"#.to_vec();
+        assert_eq!(
+            unban_line(&req, 400),
+            "tfps_ctl serve: HTTP unban from 192.0.2.7: 400 Bad Request"
+        );
+        let many = vec!["\"203.0.113.1\""; MAX_UNBAN_ADDRESSES].join(",");
+        req.body = format!(r#"{{"ips":[{many}]}}"#).into_bytes();
+        let line = unban_line(&req, 422);
+        assert!(
+            line.contains("256 address(es)") && line.len() < 400,
+            "{line}"
         );
     }
 
@@ -2269,6 +2545,7 @@ mod tests {
                 _: &[String],
                 _: &str,
                 _: Option<&str>,
+                _: Option<IpAddr>,
             ) -> Result<UnbanOutcome, String> {
                 Err("x".into())
             }
@@ -2351,19 +2628,26 @@ mod tests {
 
     #[test]
     fn a_non_loopback_listener_is_warned_about() {
-        assert_eq!(bind_warning("127.0.0.1:9060".parse().unwrap(), true), None);
         assert_eq!(
-            bind_warning("127.10.0.1:9060".parse().unwrap(), false),
+            bind_warning("127.0.0.1:9060".parse().unwrap(), true, false),
             None
         );
-        let w = bind_warning("0.0.0.0:9060".parse().unwrap(), false).expect("warns");
+        assert_eq!(
+            bind_warning("127.10.0.1:9060".parse().unwrap(), false, true),
+            None
+        );
+        let w = bind_warning("0.0.0.0:9060".parse().unwrap(), false, false).expect("warns");
         assert!(
             w.starts_with("WARNING") && w.contains("no authentication"),
             "{w}"
         );
         assert!(!w.contains("lift"), "{w}");
-        let w = bind_warning("192.0.2.1:9060".parse().unwrap(), true).expect("warns");
+        let w = bind_warning("192.0.2.1:9060".parse().unwrap(), true, true).expect("warns");
         assert!(w.contains("lift"), "{w}");
+        assert!(
+            w.contains("token") && w.contains("TLS") && !w.contains("no authentication"),
+            "with a token it says what is still missing: {w}"
+        );
     }
 
     /// The whole path once, over a real loopback socket.
@@ -2386,6 +2670,82 @@ mod tests {
         );
     }
 
+    /// One address cannot take every place: past its cap it is refused at once,
+    /// while another address still gets an answer.
+    #[test]
+    fn one_address_cannot_hold_every_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let o = Options {
+            head_deadline: Duration::from_secs(1),
+            deadline: Duration::from_secs(10),
+            ..off()
+        };
+        std::thread::spawn(move || serve(listener, Arc::new(up()), o));
+        let read = |mut s: TcpStream| {
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let silent: Vec<TcpStream> = (0..MAX_PER_PEER)
+            .map(|_| TcpStream::connect(addr).expect("connect"))
+            .collect();
+        let refused = read(TcpStream::connect(addr).expect("connect"));
+        assert!(refused.starts_with("HTTP/1.1 429 "), "{refused}");
+
+        let other = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("socket");
+        let from: std::net::SocketAddr = "127.0.0.2:0".parse().unwrap();
+        other.bind(&from.into()).expect("bind 127.0.0.2");
+        other.connect(&addr.into()).expect("connect");
+        let mut other = TcpStream::from(other);
+        other
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let answered = read(other);
+        assert!(answered.starts_with("HTTP/1.1 200 "), "{answered}");
+        drop(silent);
+    }
+
+    #[test]
+    fn a_peers_places_come_back_when_its_connections_end() {
+        let peers = Arc::new(Peers::default());
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut held: Vec<_> = (0..MAX_PER_PEER).map(|_| peers.enter(ip)).collect();
+        assert!(held.iter().all(Option::is_some));
+        assert!(peers.enter(ip).is_none(), "at the cap");
+        assert!(peers.enter("192.0.2.2".parse().unwrap()).is_some());
+        held.pop();
+        assert!(peers.enter(ip).is_some(), "one place came back");
+        drop(held);
+        assert!(peers.0.lock().unwrap().is_empty(), "nothing is remembered");
+    }
+
+    #[test]
+    fn a_connection_queued_too_long_is_turned_away() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (stream, from) = l.accept().unwrap();
+        let o = Options {
+            deadline: Duration::from_millis(50),
+            ..off()
+        };
+        let q = Queued {
+            stream,
+            slot: Arc::new(Peers::default()).enter(from.ip()).unwrap(),
+            since: Instant::now(),
+        };
+        std::thread::sleep(Duration::from_millis(80));
+        serve_queued(q, &up(), &o);
+        let mut out = String::new();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.read_to_string(&mut out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 503 "), "{out}");
+    }
+
     /// A client that connects and says nothing is cut off by the read timeout,
     /// not held forever.
     #[test]
@@ -2400,7 +2760,7 @@ mod tests {
             ..off()
         };
         let start = std::time::Instant::now();
-        handle_connection(server, &up(), &o);
+        handle_connection(server, None, &up(), &o);
         assert!(start.elapsed() < Duration::from_secs(2));
         let mut out = String::new();
         client
