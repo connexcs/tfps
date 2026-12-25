@@ -115,7 +115,9 @@ pub struct Feed {
 /// What a restored list came down to. See [`Feed::restore`].
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Restored {
-    pub ips: Vec<Ipv4Addr>,
+    /// Address, and the seconds its block has left: 1 to [`RETENTION_SECS`], never the `0`
+    /// that would mean a block with no expiry.
+    pub ips: Vec<(Ipv4Addr, u32)>,
     pub refused: usize,
     /// Left out because the list is larger than [`MAX_HELD`].
     pub over: usize,
@@ -135,19 +137,26 @@ impl Feed {
         }
     }
 
-    /// Takes back the persisted list, newest first, through the same filter and the same
-    /// ceiling as a page. The result is what may be blocked again, for [`RETENTION_SECS`]
-    /// from `now`.
-    pub fn restore(&mut self, stored: Vec<Ipv4Addr>, now: u32) -> Restored {
+    /// Takes back the persisted list of (address, when the feed last gave it), newest first,
+    /// through the same filter and the same ceiling as a page. The result is what may be
+    /// blocked again, each for what is left of its [`RETENTION_SECS`]: a restart is not
+    /// news from the feed, and does not prolong a block.
+    pub fn restore(&mut self, stored: Vec<(Ipv4Addr, u32)>, now: u32) -> Restored {
         let mut out = Restored::default();
-        for ip in stored {
+        for (ip, ts) in stored {
+            // A time ahead of the clock counts as now, or the block would outlast the week.
+            let ts = ts.min(now);
+            let left = RETENTION_SECS.saturating_sub(now - ts);
+            if left == 0 {
+                continue;
+            }
             if is_reserved(ip) {
                 out.refused += 1;
             } else if self.held.len() >= MAX_HELD {
                 out.over += 1;
             } else {
-                self.held.insert(ip, now);
-                out.ips.push(ip);
+                self.held.insert(ip, ts);
+                out.ips.push((ip, left));
             }
         }
         out
@@ -1359,10 +1368,17 @@ mod tests {
     fn the_ceiling_and_the_filter_hold_across_a_restart() {
         let mut stored = vec![Ipv4Addr::new(192, 168, 1, 1)];
         stored.extend(endless(0, MAX_HELD + 7).ips);
+        let stored: Vec<(Ipv4Addr, u32)> = stored.into_iter().map(|ip| (ip, 1_000)).collect();
         let mut feed = Feed::new(Some("500"));
         let back = feed.restore(stored.clone(), 1_000);
         assert_eq!((back.refused, back.over), (1, 7));
-        assert_eq!(back.ips, stored[1..=MAX_HELD], "the first ones, the newest");
+        assert!(
+            back.ips
+                .iter()
+                .map(|(ip, _)| ip)
+                .eq(stored[1..=MAX_HELD].iter().map(|(ip, _)| ip)),
+            "the first ones, the newest"
+        );
         let one_more = Batch {
             ips: vec![Ipv4Addr::new(185, 243, 5, 75)],
             next_id: Some("501".into()),
@@ -1372,6 +1388,41 @@ mod tests {
             feed.step(Ok(one_more), 1_000).0.is_empty(),
             "restored addresses count against the ceiling"
         );
+    }
+
+    // A restart used to give every stored address a fresh week, so one the feed gave almost a
+    // week ago could stay blocked for almost two.
+    #[test]
+    fn a_restart_does_not_prolong_a_block() {
+        let day = 86_400;
+        let now = 100 * day;
+        let mut feed = Feed::new(None);
+        let back = feed.restore(
+            vec![
+                (feed_ip(1), now + 50), // the clock went back since
+                (feed_ip(2), now),
+                (feed_ip(3), now - 6 * day),
+                (feed_ip(4), now - RETENTION_SECS + 1),
+                (feed_ip(5), now - RETENTION_SECS),
+                (feed_ip(6), now - 30 * day),
+            ],
+            now,
+        );
+        assert_eq!(
+            back.ips,
+            [
+                (feed_ip(1), RETENTION_SECS),
+                (feed_ip(2), RETENTION_SECS),
+                (feed_ip(3), day),
+                (feed_ip(4), 1),
+            ],
+            "what is left of the week, and nothing for what is past it"
+        );
+        // The room they take is given back when their blocks end, not a week from now.
+        feed.step(Ok(Batch::default()), now + day);
+        let mut held: Vec<_> = feed.held.keys().copied().collect();
+        held.sort();
+        assert_eq!(held, [feed_ip(1), feed_ip(2)]);
     }
 
     // Pages that never run out and never add anything reach no ceiling of addresses.

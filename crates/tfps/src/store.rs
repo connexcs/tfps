@@ -357,18 +357,23 @@ impl Store {
         tx.commit().map_err(|e| format!("commit: {e}"))
     }
 
-    /// The feed addresses still worth applying. `since` bounds how stale an entry may be —
+    /// The feed addresses still worth applying, as (ip, when the feed last gave it). `since` bounds how stale an entry may be —
     /// APIBAN is a rolling list of hotspots, not a permanent verdict on an address. Newest
     /// first, so that a caller with room for only some keeps the freshest.
-    pub fn apiban_since(&self, since: u32) -> Result<Vec<Ipv4Addr>, String> {
+    pub fn apiban_since(&self, since: u32) -> Result<Vec<(Ipv4Addr, u32)>, String> {
         let mut st = self
             .conn
-            .prepare("SELECT ip FROM apiban_ip WHERE ts >= ?1 ORDER BY ts DESC")
+            .prepare("SELECT ip, ts FROM apiban_ip WHERE ts >= ?1 ORDER BY ts DESC")
             .map_err(|e| format!("reading apiban_ip: {e}"))?;
         let rows = st
-            .query_map(params![since], |r| r.get::<_, String>(0))
+            .query_map(params![since], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+            })
             .map_err(|e| format!("iterating apiban_ip: {e}"))?;
-        Ok(rows.flatten().filter_map(|s| s.parse().ok()).collect())
+        Ok(rows
+            .flatten()
+            .filter_map(|(ip, ts)| ip.parse().ok().map(|ip| (ip, ts)))
+            .collect())
     }
 
     /// Persists the known-good registered peers.
@@ -1305,14 +1310,14 @@ mod tests {
         let fresh = s.apiban_since(now - 7 * day).unwrap();
         assert_eq!(
             fresh,
-            vec![Ipv4Addr::new(45, 134, 144, 130)],
+            vec![(Ipv4Addr::new(45, 134, 144, 130), now - 2 * day)],
             "stale entries stay out"
         );
         assert_eq!(
             s.apiban_since(0).unwrap(),
             vec![
-                Ipv4Addr::new(45, 134, 144, 130),
-                Ipv4Addr::new(185, 243, 5, 75)
+                (Ipv4Addr::new(45, 134, 144, 130), now - 2 * day),
+                (Ipv4Addr::new(185, 243, 5, 75), now - 30 * day)
             ],
             "but they are still on file, newest first"
         );
@@ -1333,7 +1338,7 @@ mod tests {
         let ip = Ipv4Addr::new(45, 134, 144, 130);
         s.apiban_save(&[ip], 100, Some(("apiban_id", "200")))
             .unwrap();
-        assert_eq!(s.apiban_since(0).unwrap(), [ip]);
+        assert_eq!(s.apiban_since(0).unwrap(), [(ip, 100)]);
         assert_eq!(s.meta_get("apiban_id").as_deref(), Some("200"));
 
         let refuse = |s: &Store, table: &str| {
@@ -1351,7 +1356,7 @@ mod tests {
             assert!(s
                 .apiban_save(&[other], 100, Some(("apiban_id", "300")))
                 .is_err());
-            assert_eq!(s.apiban_since(0).unwrap(), [ip], "{table}");
+            assert_eq!(s.apiban_since(0).unwrap(), [(ip, 100)], "{table}");
             assert_eq!(s.meta_get("apiban_id").as_deref(), Some("200"), "{table}");
         }
         drop(s);

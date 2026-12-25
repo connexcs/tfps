@@ -433,8 +433,8 @@ exemption shows as cold.
 The collaborative [APIBAN](https://apiban.org) list, fed by honeypots, on a **separate
 thread**: HTTP never touches the packet path. That is exactly where the 2023 TFPS died — a
 synchronous `rest_get()` per INVITE, ~26 INVITEs/s, any outage froze every call. Here the
-feed is resumed from its persisted cursor, re-applied for 7 days after a restart (so the
-integration never comes back protecting nothing), and honours `ignoreip`. The key is read
+feed is resumed from its persisted cursor, re-applied after a restart for what is left of each
+address's 7 days (so the integration never comes back protecting nothing), and honours `ignoreip`. The key is read
 only from the config file (installed `0600`); it is deliberately not a command-line flag,
 because argv is visible to local users and shell history.
 

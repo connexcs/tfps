@@ -893,12 +893,31 @@ fn main() -> ExitCode {
             match s.apiban_since(start.0.saturating_sub(APIBAN_RETENTION_SECS)) {
                 Ok(ips) => {
                     let stored = feed.restore(ips, start.0);
+                    // The manual bans re-applied above: one that outlasts the feed's block
+                    // must not be cut down to it.
+                    let manual: std::collections::HashMap<Ipv4Addr, u64> = if args
+                        .reapply_manual_bans
+                    {
+                        let dir =
+                            tfps::manual_log::resolve_dir(args.manual_log_dir.as_deref(), &args.db);
+                        let (actions, _) = tfps::manual_log::read_all(&dir);
+                        tfps::manual_log::reapply_plan(&actions, start.0)
+                            .into_iter()
+                            .map(|r| (r.ip, r.ttl_secs))
+                            .collect()
+                    } else {
+                        Default::default()
+                    };
                     let (mut restored, mut failed) = (0u64, 0u64);
-                    for ip in stored.ips {
+                    for (ip, left) in stored.ips {
+                        let left = u64::from(left);
+                        if manual.get(&ip).is_some_and(|ttl| *ttl == 0 || *ttl >= left) {
+                            continue;
+                        }
                         if ignoreip.exempt(ip).is_some() || engine.is_known_peer(ip, start) {
                             continue;
                         }
-                        match e.block(ip, u64::from(APIBAN_RETENTION_SECS)) {
+                        match e.block(ip, left) {
                             Ok(()) => {
                                 e.note_block(ip, "apiban", "restored");
                                 restored += 1;
