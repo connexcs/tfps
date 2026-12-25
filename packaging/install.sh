@@ -132,7 +132,10 @@ find_checkout() {
     # Prints the top of the checkout this very file is part of, or nothing. Only the
     # script's own path counts: piped into sh, or downloaded by the one-liner, it is not
     # <top>/packaging/install.sh, and the current directory is never consulted.
-    [ -f "$0" ] || return 0
+    # Piped into sh, $0 is a bare name such as "sh", which a file of that name in the
+    # current directory must not be able to answer for.
+    case "${0##*/}" in install.sh) ;; *) return 0 ;; esac
+    [ -f "$0" ] && [ ! -L "$0" ] || return 0
     self=$(readlink -f -- "$0") || return 0
     case "$self" in */packaging/install.sh) ;; *) return 0 ;; esac
     top=${self%/packaging/install.sh}
@@ -189,6 +192,10 @@ unpack_tarball() {
     # $1: tarball path. Layout: tfps-x86_64-linux-musl/{tfps,tfps_ctl,ebpf/,packaging/}
     mkdir -p "$TMP/rel"
     tar -xzf "$1" -C "$TMP/rel" || die "could not unpack the tarball"
+    # Only plain files and directories: a link in the archive would have what follows
+    # read, and install as root, a file from outside it.
+    odd=$(find "$TMP/rel" ! -type f ! -type d -print -quit) || die "could not check the tarball"
+    [ -z "$odd" ] || die "the tarball contains ${odd#"$TMP/rel/"}, which is neither a file nor a directory; refusing it"
     SRC="$TMP/rel/$ASSET"
     BIN="$SRC"
     [ -x "$BIN/tfps" ] && [ -x "$BIN/tfps_ctl" ] && [ -f "$SRC/ebpf/tfps_xdp.c" ] \
