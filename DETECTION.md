@@ -173,11 +173,12 @@ and outcome come from.
 
 **Request** — everything else is put through `parse_request` (`sip.rs:197`):
 
-1. the payload must be valid UTF-8 (SIP headers are ASCII in practice; a non-UTF-8 payload
-   is junk or is not SIP, and the handling is the same either way);
-2. lines are split on `\r\n` **and** on bare `\n`, because real-world stacks emit both;
-3. the request line must be `METHOD Request-URI SIP/x.y` — three space-separated tokens
-   with the version starting `SIP/`;
+1. empty lines before the request line are skipped (RFC 3261 §7.5), and lines are split on
+   `\r\n` **and** on bare `\n`, because real-world stacks emit both;
+2. the request line must be `METHOD Request-URI SIP/x.y` — three tokens separated by any run
+   of spaces or tabs, with the version starting `SIP/` in either case;
+3. a byte that is not valid UTF-8 affects only the header it is in, and is kept as the
+   character with the same number, so two values that differ only there stay different;
 4. headers are read until the first empty line. **The body is never read** — SDP is
    irrelevant to every decision this system makes.
 
@@ -195,14 +196,18 @@ Only these headers are kept, each for a stated reason:
 | `Authorization` / `Proxy-Authorization` | — | **presence is the brute-force signal** |
 
 Header names are matched case-insensitively and accept the compact forms of RFC 3261 §20.
-Values are borrowed from the input buffer — the parse allocates nothing, which is what
-keeps the decision path free of allocation per INVITE.
+Values are borrowed from the input buffer — the parse of an ordinary message allocates
+nothing, which is what keeps the decision path free of allocation per INVITE.
 
-A folded (continued) header line sets `folded = true` and is skipped: this parser does not
-join continuations, and the flag records that a value may be truncated rather than
-pretending otherwise.
+A folded (continued) header line is joined to its header, in requests and responses alike: a
+server copies the request's headers into its answer, folding included, so refusing a folded
+response would let the sender hide its own rejections. A response with a second `Call-ID` or
+`CSeq` is still ignored as ambiguous.
 
-Anything that fails all three is counted as `not_sip`. With `--debug-unparsed` the first
+The parser is as lenient as the stacks behind it on purpose: a message it refuses is judged
+by no rule.
+
+Anything that fits none of these is counted as `not_sip`. With `--debug-unparsed` the first
 72 bytes are printed with non-printable bytes shown as `.`, because "could not parse" has
 to be investigable or the counter is a number nobody can act on.
 
@@ -280,7 +285,13 @@ offline, and it follows directly from how digest works:
 REGISTER (no Authorization)  →  401 + nonce     the normal handshake. Ignored.
 REGISTER (Authorization)     →  200 OK          accepted. The count is cleared.
 REGISTER (Authorization)     →  401 again       a rejected password. THIS is the signal.
+REGISTER (Authorization)     →  403             the same, only with `auth_fail_on_403`.
 ```
+
+A `403` counts only when `auth_fail_on_403` is on, and only for a `REGISTER` that carried a
+credential. It is off by default because some softswitches answer `403` to a correct
+credential (a disabled account, an address restriction); turn it on for one that refuses a
+wrong password this way. To an `INVITE` a `403` is a routing or permission answer.
 
 The first request never carries a credential; the second one does. So a `401` is only
 evidence of anything once you know which of the two it answered — which means the response
@@ -314,11 +325,14 @@ block lands on the party being challenged — never on the softswitch for having
 | constant | value | basis |
 |---|---|---|
 | `AUTH_FAILURES_TO_BLOCK` | 5 | the `maxretry` default of the `fail2ban` Asterisk jail |
+| `AUTH_FAILURES_TOTAL_TO_BLOCK` | 30 | failures over all AORs together; above seven lines of one device failing at the per-AOR maximum |
 | `AUTH_FAILURE_WINDOW_SECS` | 600 | its `findtime` default — a decade of field use behind both |
 
 An accepted credential **clears that AOR's count**: someone who fixes a mistyped password is
 not condemned by their next slip, while a valid account cannot reset a run against a
-different extension. The failure ring is per AOR for exactly that reason.
+different extension. Failures are counted per AOR for exactly that reason, and a source that
+spreads its guesses over many AORs meets the total instead: 30 failures in the window,
+whichever AORs they were for.
 
 The rule counts failures rather than volume. A NAT whose phones succeed is not flagged; a
 NAT with no captured responses can still look like an enumerator, so put it in `ignoreip`.
@@ -514,13 +528,20 @@ minutes.
 | ceiling | value | behaviour on reaching it |
 |---|---|---|
 | pairs per peer | 50,000 | prune pairs unseen for over an hour; if still full, refuse the new pair and count `pairs_dropped` |
-| distinct peers | 10,000 | refuse the new peer and count `peers_dropped` |
+| distinct peers | 10,000 | evict the least recently seen peers and count `peers_evicted`; refuse and count `peers_dropped` only if declared peers fill the table |
 
 The prune is the right shape for the attack: pairs seen once and never again — the exact
 signature of A-number rotation — fall out on their own, while legitimate pairs that come
 back survive. A refused pair still **passes**; what is lost is learning about that
 A-number, not the integrity of the process. Both counters appear in the report, because a
 non-zero `pairs_dropped` is itself the symptom of a rotation attack.
+
+A peer's address can be spoofed over UDP, so anyone can fill the peer table; refusing new
+peers there would switch the stateful rules off for everyone else. Eviction removes a
+sixteenth of the table at a time, so its cost per packet stays small. A peer seen more than
+once is kept ten minutes longer than a one-packet source, and one with a learned behavioural
+baseline seven days longer, as long as those are not more than half the table. A peer with a
+declared dial plan is never evicted.
 
 The ceilings also apply on restore from SQLite: persisted state cannot be used to walk
 around the limit.
@@ -602,7 +623,7 @@ Every counter exists to answer a question an operator would otherwise have to gu
 | `noise (%)` | how much of the wire is scanning — the number that predicts a clean sngrep |
 | `injection` | attacks with no innocent explanation |
 | `auth_att` | requests that carried a credential |
-| `auth_fail` | credentials **rejected** — the brute-force signal |
+| `auth_fail` | credentials **rejected** (`401`/`407`, or `403` to a `REGISTER` with `auth_fail_on_403`) — the brute-force signal |
 | `auth_ok` | credentials accepted; a run of failures is cleared by one of these |
 | `auth_chal` | digest challenges seen. **Zero with a non-zero `auth_att`** means the softswitch is not answering, so only the backstop can fire — and that is warned about |
 | `auth_volume` | sources condemned by the volume backstop |
@@ -612,6 +633,7 @@ Every counter exists to answer a question an operator would otherwise have to gu
 | `blocks` / `would_block` | enforcement, and what enforcement *would* have been during learning |
 | `peers` / `pairs` | the size of the learning state |
 | `pairs_dropped` / `peers_dropped` | non-zero means a ceiling was hit — the signature of A-number rotation |
+| `peers_evicted` | more sources than the peer table holds: suspect a spoofed-source flood |
 | `XDP: dropped/seen/expired/in_map/blocked_by_us` | what the kernel side actually did; `blocked_by_us` is counted separately because in shared mode the map total is mostly its owner's work |
 
 The alarms are requirements, not features: no packets on the watched ports; SIP present on

@@ -191,7 +191,8 @@ bursts to strange destinations are normal there, and poison itself.
 a `401` with a nonce and is resent with `Authorization`. Counting challenges would block
 every customer.
 
-What counts is a request that **carried a credential and was answered `401`/`407` anyway**:
+What counts is a request that **carried a credential and was answered `401`/`407` anyway**
+(and, with `"auth_fail_on_403": true`, a `REGISTER` with a credential answered `403`):
 
 ```
 REGISTER (no Authorization)  →  401 + nonce     the normal handshake, ignored
@@ -199,7 +200,8 @@ REGISTER (Authorization)     →  200 OK          accepted — the count is clea
 REGISTER (Authorization)     →  401 again       a rejected password. This is the signal.
 ```
 
-Five rejections in ten minutes condemn the source — `fail2ban`'s `maxretry`/`findtime` for
+Five rejections for one extension in ten minutes, or thirty over all of them, condemn the
+source — `fail2ban`'s `maxretry`/`findtime` for
 the Asterisk jail, deliberately, but read off the wire instead of a log the softswitch may
 not be writing. Requests are matched to responses by the `Via` branch (RFC 3261 §17.1.3),
 falling back to `Call-ID` + `CSeq`. A retransmitted `401` counts once; an accepted credential
@@ -350,6 +352,7 @@ integrations. Never **policy** configuration, which would say what fraud is.
   "behavioural": false,
   "enforce_behavioural": false,
   "no_enforce_one_way": false,
+  "auth_fail_on_403": false,
   "apiban_key": "optional-key",
 
   "learn_days": 30,
@@ -499,6 +502,7 @@ why).
 | `--no-enforce` | observe only, do not touch XDP |
 | `--no-enforce-one-way` | report user-agent, scanner, injection, duplicate-header, registration-scan and auth-volume evidence, but do not block it (spoofable source); response-based auth failures and APIBAN still enforce |
 | `--enforce-one-way` | override a config file that set `no_enforce_one_way: true` |
+| `--auth-fail-on-403` | count a `403` answering a `REGISTER` with credentials as a failed login (or `"auth_fail_on_403": true`). Off by default: only for a softswitch that refuses a wrong password with `403` and never answers `403` to a correct one |
 | `--enforce-behavioural` | enforce a behavioural `Block` by writing the source into XDP for `block_ttl` (requires `--behavioural`) |
 | `--no-enforce-behavioural` | report behavioural verdicts only (default) |
 | `--config PATH` | configuration (default `/etc/tfps/config.json`) |

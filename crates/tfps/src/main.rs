@@ -56,6 +56,8 @@ struct Args {
     no_enforce: bool,
     /// Report one-way perimeter evidence but do not enforce it (spoofable source).
     no_enforce_one_way: bool,
+    /// Count a `403` to a credentialed `REGISTER` as a rejected credential.
+    auth_fail_on_403: bool,
     db: PathBuf,
     /// `manual_log_dir` from the configuration file.
     manual_log_dir: Option<PathBuf>,
@@ -106,6 +108,7 @@ impl Default for Args {
             block_ttl: 3600,
             no_enforce: false,
             no_enforce_one_way: false,
+            auth_fail_on_403: false,
             db: PathBuf::from(store::DEFAULT_PATH),
             manual_log_dir: None,
             reapply_manual_bans: false,
@@ -149,6 +152,7 @@ USAGE: tfps [options]
       --no-enforce         observe only, do not load XDP
       --no-enforce-one-way report one-way evidence but do not block it
       --enforce-one-way    override a config that enabled one-way report-only
+      --auth-fail-on-403   count a 403 to a REGISTER with credentials as a failed login
       --enforce-behavioural enforce behavioural Block in XDP (requires --behavioural)
       --no-enforce-behavioural report-only behavioural verdicts (default)
       --db PATH            SQLite database             (default: /var/lib/tfps/tfps.db)
@@ -230,6 +234,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
             "--no-enforce" => a.no_enforce = true,
             "--no-enforce-one-way" => a.no_enforce_one_way = true,
             "--enforce-one-way" => a.no_enforce_one_way = false,
+            "--auth-fail-on-403" => a.auth_fail_on_403 = true,
             "--db" => a.db = PathBuf::from(next("--db")?),
             "--no-db" => a.db = PathBuf::new(),
             // The key is a secret: accept config only, never argv (/proc/<pid>/cmdline and
@@ -346,6 +351,9 @@ fn apply_config(a: &mut Args, c: &config::Config) {
     if !a.given.contains("--no-enforce-one-way") && !a.given.contains("--enforce-one-way") {
         a.no_enforce_one_way = c.no_enforce_one_way;
     }
+    if c.auth_fail_on_403 {
+        a.auth_fail_on_403 = true;
+    }
 
     for (ip, pc) in &c.peers {
         match ip.parse::<Ipv4Addr>() {
@@ -445,6 +453,7 @@ fn main() -> ExitCode {
 
     let plan = DialPlan::new(args.intl_prefixes.clone());
     let mut engine = Engine::new(plan, mode);
+    engine.set_auth_fail_on_403(args.auth_fail_on_403);
     if args.behavioural {
         engine = engine.with_behavioural();
     }
@@ -1736,6 +1745,7 @@ fn counter_line(s: &tfps_core::engine::Stats, hep: Option<hep_forward::Counters>
         ("known_dropped", s.known_peers_dropped),
         ("pairs_dropped", s.pairs_dropped),
         ("peers_dropped", s.peers_dropped),
+        ("peers_evicted", s.peers_evicted),
     ]
     .iter()
     .map(|(k, v)| format!("{k}={v}"))

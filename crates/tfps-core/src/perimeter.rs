@@ -336,6 +336,19 @@ impl NoiseFilter {
 /// account must not wipe a run against another.
 pub const AUTH_FAILURES_TO_BLOCK: usize = 5;
 
+/// How many failed authentications within the same window condemn a source **whichever AORs
+/// they were for**.
+///
+/// The per-AOR rule alone leaves a gap: four guesses at each of nine extensions stays under
+/// both it and the registration-scan floor. This closes most of it, and the number is set by
+/// what must not be hit — a multi-line device whose lines all share one stale password. Each
+/// line may fail at most four times in the window before the per-AOR rule applies anyway, so
+/// thirty clears seven lines failing at that maximum (28), and nine lines — the most the
+/// registration-scan floor allows — retrying every 200 s or slower (27). A device with one
+/// or two bad lines is nowhere near it. The volume backstop, 50 in 60 s, is a different
+/// scale: it counts attempts that may have succeeded, so it has to be far looser.
+pub const AUTH_FAILURES_TOTAL_TO_BLOCK: usize = 30;
+
 /// Window for the failure counter, in seconds.
 pub const AUTH_FAILURE_WINDOW_SECS: u32 = 600;
 
@@ -490,59 +503,55 @@ impl<const N: usize> RegProbes<N> {
 ///
 /// A single successful login must not wipe failures recorded while guessing a *different*
 /// account: an attacker holding one valid credential could otherwise alternate it with
-/// guesses and keep the counter at zero forever. The ring has the same five slots; the
-/// threshold counts only failures for the same AOR in the window.
-#[derive(Debug, Clone)]
+/// guesses and keep the counter at zero forever.
+///
+/// The last `AUTH_FAILURES_TOTAL_TO_BLOCK` failures are kept, oldest first. That is enough
+/// for both thresholds to be exact: a longer history in the window would already have
+/// tripped the total. Allocated on the first failure, so the many sources that never fail
+/// cost nothing, and never larger than that.
+#[derive(Debug, Clone, Default)]
 pub struct AuthFailures {
-    entries: [(u64, u32); AUTH_FAILURES_TO_BLOCK],
-    len: u8,
-    next: u8,
-}
-
-impl Default for AuthFailures {
-    fn default() -> Self {
-        Self {
-            entries: [(0, 0); AUTH_FAILURES_TO_BLOCK],
-            len: 0,
-            next: 0,
-        }
-    }
+    entries: Vec<(u64, u32)>,
 }
 
 impl AuthFailures {
-    /// Records a rejection for `aor` and reports how many for that AOR fall inside `span`.
+    /// Records a rejection for `aor`. Reports how many failures fall inside `span` — for that
+    /// AOR, or for the whole source when that is the threshold reached — and whether either
+    /// threshold was.
     pub fn record(&mut self, aor: u64, now: u32, span: u32) -> (u32, bool) {
-        self.entries[self.next as usize] = (aor, now);
-        self.next = ((self.next as usize + 1) % AUTH_FAILURES_TO_BLOCK) as u8;
-        if (self.len as usize) < AUTH_FAILURES_TO_BLOCK {
-            self.len += 1;
+        self.entries.retain(|(_, t)| now.saturating_sub(*t) < span);
+        if self.entries.len() >= AUTH_FAILURES_TOTAL_TO_BLOCK {
+            self.entries.remove(0);
         }
+        self.entries.push((aor, now));
         let n = self.count_within(aor, now, span);
-        (n, n as usize >= AUTH_FAILURES_TO_BLOCK)
+        if n as usize >= AUTH_FAILURES_TO_BLOCK {
+            return (n, true);
+        }
+        let total = self.entries.len();
+        if total >= AUTH_FAILURES_TOTAL_TO_BLOCK {
+            return (total as u32, true);
+        }
+        (n, false)
     }
 
     /// How many failures for `aor` fall inside `span`.
     pub fn count_within(&self, aor: u64, now: u32, span: u32) -> u32 {
-        self.entries[..self.len as usize]
+        self.entries
             .iter()
             .filter(|(a, t)| *a == aor && now.saturating_sub(*t) < span)
             .count() as u32
     }
 
-    /// Forgets the failures for one accepted AOR.
+    /// Forgets the failures for one accepted AOR. Its slots are freed, not blanked: blanks
+    /// would push the failures of other AORs out of the history.
     pub fn clear_aor(&mut self, aor: u64) {
-        for entry in &mut self.entries[..self.len as usize] {
-            if entry.0 == aor {
-                entry.0 = u64::MAX; // a sentinel that no real hash will match
-                entry.1 = 0;
-            }
-        }
+        self.entries.retain(|(a, _)| *a != aor);
     }
 
     /// Forgets everything. Kept for tests that need a clean ring.
     pub fn clear(&mut self) {
-        self.len = 0;
-        self.next = 0;
+        self.entries.clear();
     }
 }
 
@@ -923,6 +932,65 @@ mod tests {
         let (n, blocks) = f.record(1001, 1100, AUTH_FAILURE_WINDOW_SECS);
         assert_eq!(n, 1, "the successful login wiped the slate");
         assert!(!blocks);
+    }
+
+    #[test]
+    fn alternating_aors_still_reaches_the_per_aor_threshold() {
+        for aors in 2..=5u64 {
+            let mut f = AuthFailures::default();
+            let fired = (0..aors as u32 * AUTH_FAILURES_TO_BLOCK as u32).any(|i| {
+                f.record(u64::from(i) % aors, 1000 + i, AUTH_FAILURE_WINDOW_SECS)
+                    .1
+            });
+            assert!(fired, "{aors} AORs in turn must not hide the run");
+        }
+    }
+
+    #[test]
+    fn failures_spread_over_many_aors_reach_the_total() {
+        let mut f = AuthFailures::default();
+        for i in 1..=AUTH_FAILURES_TOTAL_TO_BLOCK as u32 {
+            let (_, fired) = f.record(u64::from(i), 1000 + i, AUTH_FAILURE_WINDOW_SECS);
+            assert_eq!(fired, i as usize == AUTH_FAILURES_TOTAL_TO_BLOCK, "{i}");
+        }
+    }
+
+    #[test]
+    fn an_own_account_cannot_push_other_failures_out_of_the_history() {
+        // Fail and then succeed on an account of one's own between guesses. The cleared
+        // entries must not use up the room the other failures need.
+        let mut f = AuthFailures::default();
+        let mut fired = false;
+        for i in 0..AUTH_FAILURES_TOTAL_TO_BLOCK as u32 {
+            for _ in 0..3 {
+                fired |= f.record(u64::MAX - 1, 1000 + i, AUTH_FAILURE_WINDOW_SECS).1;
+            }
+            f.clear_aor(u64::MAX - 1);
+            fired |= f.record(u64::from(i), 1000 + i, AUTH_FAILURE_WINDOW_SECS).1;
+        }
+        assert!(fired);
+    }
+
+    #[test]
+    fn a_multi_line_device_with_a_stale_password_stays_under_the_total() {
+        // Seven lines at the four failures the per-AOR rule tolerates, and nine lines
+        // retrying every 200 s for an hour.
+        let mut f = AuthFailures::default();
+        for i in 0..28u32 {
+            assert!(
+                !f.record(u64::from(i % 7), 1000 + i, AUTH_FAILURE_WINDOW_SECS)
+                    .1
+            );
+        }
+        let mut f = AuthFailures::default();
+        for round in 0..18u32 {
+            for line in 0..9u64 {
+                assert!(
+                    !f.record(line, 1000 + round * 200, AUTH_FAILURE_WINDOW_SECS)
+                        .1
+                );
+            }
+        }
     }
 
     #[test]
