@@ -396,10 +396,19 @@ One interface holds one XDP program. If another product already runs one and pin
 map (a `hash<u32,u64>`), set `"drop_map": "/sys/fs/bpf/…"` (or `--drop-map`) and TFPS writes
 its blocks into that map instead of loading its own program. This is **opt-in**: a pinned map
 that merely exists is ignored, with one line in the journal saying so, because a pin does not
-prove that anything enforces through it. And if the map you named cannot be opened, TFPS does
-not attach its own program instead: it raises the `enforcement INACTIVE` alarm and only
-observes until you correct the path or remove the setting, and restart it. Blocks written to a shared map belong to that map:
-they stay in it, until they expire, after TFPS stops.
+prove that anything enforces through it.
+
+At startup TFPS checks that a loaded XDP program uses the map you named. If none does, or the
+map cannot be opened, TFPS does not attach its own program instead: it raises the
+`enforcement INACTIVE` alarm and only observes. The check is made once, so **the other product
+has to be running first**: if it loads its program after TFPS started, restart TFPS
+(`systemctl restart tfps`), and to get the order right at boot add `After=other.service` with
+`systemctl edit tfps`. What TFPS cannot check is that the program is attached to the interface
+your SIP arrives on, or that it stays loaded afterwards. A map the program reaches only through
+another map (a map of maps) is not recognised as used.
+
+Blocks written to a shared map belong to that map: they stay in it, until they expire, after
+TFPS stops.
 
 ### `peers` — the dial plan per PBX
 

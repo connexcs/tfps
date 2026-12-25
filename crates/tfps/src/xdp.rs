@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use aya::maps::{Array, HashMap as BpfHashMap, Map, MapData, MapError, MapType, RingBuf};
-use aya::programs::{Xdp, XdpMode};
+use aya::programs::{loaded_programs, ProgramError, ProgramInfo, Xdp, XdpMode};
 use aya::Ebpf;
 
 use crate::drops::{
@@ -175,6 +175,21 @@ impl Enforcer {
         let (map, id) =
             open_hash(MapData::from_pin(path).map_err(|e| format!("opening pin: {e}"))?)
                 .map_err(|e| format!("map is not a hash<u32,u64>: {e}"))?;
+        match map_reader(id, loaded_programs().map(|p| p.and_then(|p| maps_of(&p)))) {
+            Reader::Found => {}
+            Reader::None => {
+                return Err(
+                    "the pinned map is not used by any loaded XDP program, so nothing would \
+                     drop what is blocked in it"
+                        .into(),
+                )
+            }
+            Reader::Unknown(e) => eprintln!(
+                "WARNING: could not check that a loaded XDP program uses the shared map {}: {e}. \
+                 If none does, nothing is being blocked.",
+                path.display()
+            ),
+        }
         Ok(Self {
             mode: format!("shared map {}", path.display()),
             blocked_by_us: 0,
@@ -601,9 +616,58 @@ impl DropSensor {
     }
 }
 
+/// Whether a loaded program reads a shared map.
+#[derive(Debug, PartialEq, Eq)]
+enum Reader {
+    Found,
+    None,
+    /// The kernel would not say, and why.
+    Unknown(String),
+}
+
+/// `BPF_PROG_TYPE_XDP`, and `BPF_PROG_TYPE_EXT`: what an XDP program is loaded as when
+/// libxdp's dispatcher runs several on one interface.
+const XDP_PROGRAM_TYPES: [u32; 2] = [6, 28];
+
+/// A loaded program's type and the ids of the maps it uses.
+fn maps_of(p: &ProgramInfo) -> Result<(u32, Vec<u32>), ProgramError> {
+    let kind = p.program_type() as u32;
+    // Every other type is skipped unread: hosts load hundreds of them.
+    let maps = if XDP_PROGRAM_TYPES.contains(&kind) {
+        p.map_ids()?.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok((kind, maps))
+}
+
+/// Looks for an XDP program among `programs` that uses the map with kernel id `map`.
+///
+/// It proves the program is loaded, not that it is attached to the right interface:
+/// the kernel lists only some attachments (a program attached over netlink is not one).
+fn map_reader(
+    map: u32,
+    programs: impl Iterator<Item = Result<(u32, Vec<u32>), ProgramError>>,
+) -> Reader {
+    let mut unknown = None;
+    for p in programs {
+        match p {
+            Ok((kind, maps)) if XDP_PROGRAM_TYPES.contains(&kind) && maps.contains(&map) => {
+                return Reader::Found
+            }
+            Ok(_) => {}
+            // Unloaded between being listed and being read: it uses nothing now.
+            Err(ProgramError::SyscallError(e))
+                if e.io_error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => unknown = Some(e.to_string()),
+        }
+    }
+    unknown.map_or(Reader::None, Reader::Unknown)
+}
+
 /// Which map is the daemon's own when its state file cannot say, from the running
 /// daemons (`pids`), the maps they have open (`held`) and the loaded maps called
-/// `blocked` (`named`): the one in both lists.
+/// `blocked` (`named`): the one in both lists, when exactly one daemon is running.
 ///
 /// Otherwise an error that says what is wrong and what to do. A daemon that enforces
 /// through a shared map holds no `blocked` map, so somebody else's never qualifies.
@@ -617,6 +681,16 @@ fn own_map(
     if pids.is_empty() {
         return Err(format!(
             "no running tfps found, so there is no block map to open ({unknown})"
+        ));
+    }
+    if pids.len() > 1 {
+        // Even with one `blocked` map between them: the other daemon may enforce through
+        // a shared map, and which of the two is meant is not ours to pick.
+        return Err(format!(
+            "several tfps processes are running (pids {pids:?}) and {} does not say which \
+             block map to use. Name a pinned map with --map PATH, or stop all but one tfps \
+             and restart it so that it publishes its state",
+            state.display()
         ));
     }
     let mut ids: Vec<u32> = named.iter().copied().filter(|i| held.contains(i)).collect();
@@ -1135,7 +1209,44 @@ mod tests {
             e.contains("state.json") && e.contains("--map") && e.contains("restart"),
             "{e}"
         );
-        assert!(find(&[10, 11], &[8, 9], &[8, 9]).is_err(), "two daemons");
+        assert!(find(&[10], &[8, 9], &[8, 9]).is_err(), "two block maps");
+        // Two daemons, one of them enforcing through a shared map: a single `blocked`
+        // map between them does not say which daemon is meant.
+        for held in [&[8, 9][..], &[7, 8], &[7]] {
+            let e = find(&[10, 11], held, &[8, 9]).expect_err("two daemons");
+            assert!(e.contains("[10, 11]") && e.contains("--map"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_shared_map_counts_only_when_a_loaded_xdp_program_uses_it() {
+        const XDP: u32 = 6;
+        let failed = |errno: i32| {
+            Err(ProgramError::SyscallError(aya::sys::SyscallError {
+                call: "bpf_prog_get_fd_by_id",
+                io_error: std::io::Error::from_raw_os_error(errno),
+            }))
+        };
+        let find = |programs: Vec<Result<(u32, Vec<u32>), ProgramError>>| {
+            map_reader(42, programs.into_iter())
+        };
+        let (enoent, eperm) = (2, 1);
+        assert_eq!(find(vec![Ok((XDP, vec![41, 42]))]), Reader::Found);
+        assert_eq!(find(vec![Ok((28, vec![42]))]), Reader::Found, "libxdp");
+        assert_eq!(
+            find(vec![failed(eperm), Ok((XDP, vec![42]))]),
+            Reader::Found
+        );
+        assert_eq!(find(vec![]), Reader::None);
+        assert_eq!(
+            find(vec![Ok((XDP, vec![41])), Ok((3, vec![42])), failed(enoent)]),
+            Reader::None,
+            "another map, not an XDP program, or already unloaded"
+        );
+        assert!(
+            matches!(find(vec![failed(eperm)]), Reader::Unknown(_)),
+            "not being allowed to look is not a finding"
+        );
     }
 
     /// A configured shared map that will not open leaves enforcement off: our own
