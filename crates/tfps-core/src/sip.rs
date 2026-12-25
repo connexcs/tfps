@@ -526,11 +526,15 @@ pub fn for_each_nonce(buf: &[u8], names: &[&str], mut visit: impl FnMut(&[u8])) 
 
 /// The `nonce` parameters of one `Digest name="value", ...` header value.
 ///
+/// Only those under the `Digest` scheme. A `nonce` in Basic or Bearer credentials is not one
+/// the server compares, so echoing it there is not an answer to a challenge. One header may
+/// list challenges of several schemes; a word before the parameter name starts the next.
+///
 /// Commas and equals signs inside a quoted string are text, so a `username` that spells
 /// out `nonce=` is not one; `cnonce` is a different parameter.
 fn nonces_in(value: &[u8], visit: &mut impl FnMut(&[u8])) {
     let (mut name, mut val) = (Vec::new(), Vec::new());
-    let (mut quoted, mut in_value) = (false, false);
+    let (mut quoted, mut in_value, mut digest) = (false, false, false);
     let mut bytes = value.iter().copied();
     loop {
         let b = bytes.next();
@@ -539,12 +543,22 @@ fn nonces_in(value: &[u8], visit: &mut impl FnMut(&[u8])) {
             Some(b'\\') if quoted => val.extend(bytes.next()),
             Some(c) if quoted => val.push(c),
             None | Some(b',') => {
-                // The first parameter follows the scheme name: `Digest nonce="..."`.
-                let last_word = name
-                    .rsplit(|c: &u8| c.is_ascii_whitespace())
-                    .find(|w| !w.is_empty());
+                let mut words = name
+                    .split(|c: &u8| c.is_ascii_whitespace())
+                    .filter(|w| !w.is_empty());
+                let (first, second) = (words.next(), words.next());
+                // `scheme`, `scheme name=` or `name=`.
+                let (scheme, param) = match (first, second) {
+                    (Some(s), Some(p)) => (Some(s), Some(p)),
+                    (s, None) if !in_value => (s, None),
+                    (p, _) => (None, p),
+                };
+                if let Some(s) = scheme {
+                    digest = s.eq_ignore_ascii_case(b"Digest");
+                }
                 let v = val.trim_ascii();
-                if last_word.is_some_and(|w| w.eq_ignore_ascii_case(b"nonce")) && !v.is_empty() {
+                let is_nonce = param.is_some_and(|p| p.eq_ignore_ascii_case(b"nonce"));
+                if digest && is_nonce && !v.is_empty() {
                     visit(v);
                 }
                 name.clear();
@@ -593,6 +607,25 @@ mod tests {
             WWW-Authenticate: Digest nonce=\"no\"\r\n\r\n\
             Authorization: Digest nonce=\"no\"\r\n";
         assert_eq!(nonces(msg), ["one", "two", "three=="]);
+    }
+
+    #[test]
+    fn only_digest_nonces_are_read() {
+        for (h, want) in [
+            ("Basic nonce=\"no\"", &[][..]),
+            ("Basic dXNlcjpw==, nonce=no", &[]),
+            ("Bearer realm=\"x\", nonce=\"no\"", &[]),
+            ("Bearer eyJ, nonce=no", &[]),
+            ("nonce=no", &[]),
+            ("dIgEsT nonce=yes", &["yes"]),
+            (
+                "Digest realm=\"a\", nonce=\"1\", Negotiate, nonce=\"no\", Digest nonce=\"2\"",
+                &["1", "2"],
+            ),
+        ] {
+            let msg = format!("REGISTER sip:pbx SIP/2.0\r\nAuthorization: {h}\r\n\r\n");
+            assert_eq!(nonces(msg.as_bytes()), want, "{h}");
+        }
     }
 
     #[test]

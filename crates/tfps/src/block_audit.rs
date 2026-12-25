@@ -7,14 +7,17 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
-/// Entries in the kernel's block map: `MAX_BLOCKED` in `ebpf/tfps_xdp.c`.
+/// Sources remembered at most: what the kernel's own block map holds (`MAX_BLOCKED` in
+/// `ebpf/tfps_xdp.c`).
 pub const MAX_BLOCKED: usize = 65_536;
 
-/// Live blocks at which the operator is told the map is filling up: 80%.
+/// Live blocks at which the operator is told a map of `capacity` is filling up: 80%.
 ///
 /// Not closer to full, because the kernel's LRU starts evicting before every entry is used:
-/// each CPU keeps up to 128 free ones to itself, 12% of the map on a 64-core host.
-pub const CAPACITY_ALARM: usize = MAX_BLOCKED / 10 * 8;
+/// each CPU keeps up to 128 free ones to itself, 12% of our own map on a 64-core host.
+pub fn alarm_at(capacity: usize) -> usize {
+    (capacity / 5 * 4).max(1)
+}
 
 /// Rows that can be written back to back. A busy hour of real scanners is well inside it,
 /// and all of them together cost the packet loop some tens of milliseconds.
@@ -106,12 +109,13 @@ impl RowBudget {
 }
 
 /// The alarm for a block map that is filling up, once each time it does.
-pub fn capacity_alarm(live: usize, alarmed: &mut bool) -> Option<String> {
-    let was = std::mem::replace(alarmed, live >= CAPACITY_ALARM);
+pub fn capacity_alarm(live: usize, capacity: usize, alarmed: &mut bool) -> Option<String> {
+    let was = std::mem::replace(alarmed, live >= alarm_at(capacity));
     (*alarmed && !was).then(|| {
         format!(
-            "ALARM: {live} sources are blocked and the block map holds {MAX_BLOCKED}. Once it is \
-             full the kernel silently lifts the blocks that were matched least recently. A \
+            "ALARM: {live} sources are blocked and the block map holds {capacity}. Once it is \
+             full, blocks are lost: the kernel silently lifts the least recently matched, or \
+             refuses new ones if the map (a shared one) is not an LRU. A \
              flood of spoofed sources does this; `--no-enforce-one-way` keeps such evidence \
              report-only."
         )
@@ -178,10 +182,14 @@ mod tests {
     #[test]
     fn the_capacity_alarm_is_said_once_each_time_the_map_fills() {
         let mut on = false;
-        assert!(capacity_alarm(CAPACITY_ALARM - 1, &mut on).is_none());
-        assert!(capacity_alarm(CAPACITY_ALARM, &mut on).is_some());
-        assert!(capacity_alarm(MAX_BLOCKED, &mut on).is_none());
-        assert!(capacity_alarm(10, &mut on).is_none());
-        assert!(capacity_alarm(MAX_BLOCKED, &mut on).is_some());
+        // Our own map, then a shared one of another size.
+        for (capacity, at) in [(MAX_BLOCKED, 52_428), (1_000, 800)] {
+            assert_eq!(alarm_at(capacity), at);
+            assert!(capacity_alarm(at - 1, capacity, &mut on).is_none());
+            let said = capacity_alarm(at, capacity, &mut on).expect("alarm");
+            assert!(said.contains(&format!("holds {capacity}.")), "{said}");
+            assert!(capacity_alarm(capacity, capacity, &mut on).is_none());
+            assert!(capacity_alarm(0, capacity, &mut on).is_none());
+        }
     }
 }

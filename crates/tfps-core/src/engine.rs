@@ -357,6 +357,44 @@ impl PendingAuth {
     }
 }
 
+/// How many requests one generation of `SentRequests` holds. Flushing both takes thousands
+/// of requests between one request and its answer, and costs an undercount, never a block.
+const SENT_PER_GENERATION: usize = 16_384;
+
+/// `(source, destination, hash of the transaction key)`.
+type SentKey = (Ipv4Addr, Ipv4Addr, u64);
+
+/// Requests seen recently, with or without a credential, so that a challenge can be matched
+/// to the one it answers.
+///
+/// Apart from `PendingAuth` on purpose. That list holds 32 credentialed transactions per
+/// peer, which requests without one would crowd out, and it needs a `PeerState`, which an
+/// unanswered request from a possibly spoofed source should not create. Two generations
+/// bound the memory without a sweep: when `recent` is full it replaces `old`.
+#[derive(Debug, Default)]
+struct SentRequests {
+    recent: HashMap<SentKey, u32>,
+    old: HashMap<SentKey, u32>,
+}
+
+impl SentRequests {
+    fn note(&mut self, key: SentKey, now: u32) {
+        if self.recent.len() >= SENT_PER_GENERATION && !self.recent.contains_key(&key) {
+            self.old = std::mem::take(&mut self.recent);
+        }
+        self.recent.insert(key, now);
+    }
+
+    /// Was this request seen, and can it still be answered? It stays: a server that keeps
+    /// no transaction state answers each retransmission, and may use a new nonce each time.
+    fn expects(&self, key: &SentKey, now: u32) -> bool {
+        self.recent
+            .get(key)
+            .or_else(|| self.old.get(key))
+            .is_some_and(|at| now.saturating_sub(*at) < PENDING_TTL_SECS)
+    }
+}
+
 /// One international INVITE, as the decision function sees it: the dialling format, the
 /// canonical destination, the request (for its transaction key) and the instant.
 struct Observation<'a> {
@@ -370,6 +408,8 @@ struct Observation<'a> {
 
 pub struct Engine {
     peers: HashMap<Ipv4Addr, PeerState>,
+    /// Requests a digest challenge may still answer.
+    sent: SentRequests,
     /// The benign hypotheses and priors every source is judged against. Starts at the
     /// cold-start defaults and is refined from the deployment's own aggregate traffic
     /// during the learning window — see `recalibrate`.
@@ -404,6 +444,7 @@ impl Engine {
     pub fn new(default_plan: DialPlan, mode: Mode) -> Self {
         Self {
             peers: HashMap::new(),
+            sent: SentRequests::default(),
             default_plan,
             mode,
             params: Params::default(),
@@ -641,7 +682,7 @@ impl Engine {
                 // After judging it: the nonce in this answer cannot vouch for the request
                 // it answers.
                 if r.is_digest_challenge() {
-                    self.remember_challenge(dst, payload, now);
+                    self.remember_challenge(dst, src, &r, payload, now);
                 }
                 return (dst, decision);
             }
@@ -661,12 +702,39 @@ impl Engine {
         )
     }
 
-    /// Remembers the nonces a challenge delivers to `peer`.
+    /// Remembers the nonces a challenge from `responder` delivers to `peer`, if it answers a
+    /// request seen going from one to the other.
+    ///
+    /// Without that match, a forged challenge could plant a nonce the attacker chose, for its
+    /// spoofed credentials to echo. The **request** may itself be spoofed, and that is
+    /// harmless: the server's genuine challenge goes to the spoofed address with a nonce the
+    /// server chose, and an attacker who is not on that path never learns it.
+    ///
+    /// Requests are noted as they are read, and the capture hands over incoming frames before
+    /// outgoing ones, so a request is here before the challenge it provoked.
     ///
     /// It creates the peer when needed: the first request of a login may be an INVITE with
     /// no credential, which leaves no state, and a nonce missed there could be used for a
     /// whole run of guesses that would never count.
-    fn remember_challenge(&mut self, peer: Ipv4Addr, payload: &[u8], now: Timestamp) {
+    fn remember_challenge(
+        &mut self,
+        peer: Ipv4Addr,
+        responder: Ipv4Addr,
+        r: &sip::Response<'_>,
+        payload: &[u8],
+        now: Timestamp,
+    ) {
+        let Some(key) = sip::transaction_key(r.via_branch(), r.call_id, r.cseq) else {
+            return;
+        };
+        let id = IssuedNonces::hash(key.as_bytes());
+        // An unspecified destination is a caller that knew only one address (`observe`).
+        if ![responder, Ipv4Addr::UNSPECIFIED]
+            .iter()
+            .any(|to| self.sent.expects(&(peer, *to, id), now.0))
+        {
+            return;
+        }
         if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&peer) {
             return;
         }
@@ -883,6 +951,20 @@ impl Engine {
         // copy than this parser. Condemn the source instead of guessing which one is real.
         if let Some(header) = req.duplicate {
             return Decision::Malformed { header };
+        }
+
+        // Any request but an ACK can be challenged, and the nonce it obtains is good for any
+        // method.
+        if req.method != Method::Ack {
+            if let Some(key) = sip::transaction_key(
+                req.via_branch(),
+                req.call_id.as_deref(),
+                req.cseq.as_deref(),
+            ) {
+                let to = responder.unwrap_or(Ipv4Addr::UNSPECIFIED);
+                self.sent
+                    .note((peer, to, IssuedNonces::hash(key.as_bytes())), now.0);
+            }
         }
 
         // A credential is stolen at `REGISTER` and spent at `INVITE`, and both are challenged
@@ -1871,11 +1953,60 @@ mod tests {
         );
         // A nonce issued to somebody else proves nothing about this source.
         let other = Ipv4Addr::new(198, 51, 100, 9);
+        e.observe_packet(other, switch(), &register(77, false), t(30));
         e.observe_packet(switch(), other, &response(77, 401), t(30));
         for n in 31..=40 {
             let d = login(&mut e, n, Some("srv"), &format!("n{n}"), n);
             assert!(matches!(d, Decision::OutOfScope(_)), "{d:?}");
         }
+    }
+
+    #[test]
+    fn a_forged_challenge_cannot_plant_a_nonce() {
+        // The attacker forges a challenge "from the server" carrying a nonce of its own, then
+        // spoofs credentials that echo it. The victim's own login is in flight, so there is
+        // a genuine transaction, whose branch the attacker does not know.
+        let mut e = engine();
+        e.observe_packet(peer(), switch(), &register(500, false), t(0));
+        // An unknown transaction from the server's address, and the victim's transaction
+        // answered from an address it was not sent to.
+        e.observe_packet(switch(), peer(), &response(77, 401), t(0));
+        let elsewhere = Ipv4Addr::new(198, 51, 100, 1);
+        e.observe_packet(elsewhere, peer(), &response(500, 407), t(0));
+        for n in 1..=10 {
+            let d = login(&mut e, n, Some("srv"), &format!("n{n}"), n);
+            assert!(matches!(d, Decision::OutOfScope(_)), "{n}: {d:?}");
+        }
+        assert_eq!(e.stats.auth_unknown_nonce, 10);
+    }
+
+    #[test]
+    fn an_unsolicited_challenge_creates_no_state() {
+        let mut e = engine();
+        e.observe_packet(switch(), peer(), &response(1, 401), t(0));
+        assert_eq!(e.peer_count(), 0);
+        // Nor does one that arrives after its transaction is over.
+        let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+        e.observe_packet(peer(), switch(), &invite_n(1, "1000"), t(0));
+        assert_eq!(
+            e.peer_count(),
+            0,
+            "an unanswered request creates none either"
+        );
+        e.observe_packet(switch(), peer(), &response(1, 407), t(PENDING_TTL_SECS));
+        assert_eq!(e.peer_count(), 0);
+    }
+
+    #[test]
+    fn unanswered_requests_are_tracked_in_bounded_memory() {
+        let mut s = SentRequests::default();
+        let key = |i: u32| (Ipv4Addr::from(i), switch(), 7);
+        for i in 0..100_000 {
+            s.note(key(i), 0);
+        }
+        assert!(s.recent.len() + s.old.len() <= 2 * SENT_PER_GENERATION);
+        assert!(s.expects(&key(99_999), 1));
+        assert!(!s.expects(&key(0), 1));
     }
 
     #[test]

@@ -1304,14 +1304,6 @@ fn main() -> ExitCode {
                         e.blocked_count(),
                         e.blocked_by_us
                     );
-                    // Counted in detail only when there could be enough of them.
-                    let live = match e.blocked_count() {
-                        n if n >= block_audit::CAPACITY_ALARM => e.live_blocks(),
-                        n => n,
-                    };
-                    if let Some(alarm) = block_audit::capacity_alarm(live, &mut capacity_alarmed) {
-                        eprintln!("{alarm}");
-                    }
                     let (n, top) = e.dropped_sources(3);
                     if n > 0 {
                         let top: Vec<String> = top
@@ -1365,6 +1357,19 @@ fn main() -> ExitCode {
                         e.blocked_count(),
                         e.blocked_by_us
                     );
+                }
+                // Whoever's map it is, a full one loses our blocks.
+                if let Some(capacity) = e.capacity() {
+                    // Counted in detail only when there could be enough of them.
+                    let live = match e.blocked_count() {
+                        n if n >= block_audit::alarm_at(capacity) => e.live_blocks(),
+                        n => n,
+                    };
+                    if let Some(alarm) =
+                        block_audit::capacity_alarm(live, capacity, &mut capacity_alarmed)
+                    {
+                        eprintln!("{alarm}");
+                    }
                 }
             }
             let suppressed = db.as_ref().map_or(0, |s| s.log_suppressed());

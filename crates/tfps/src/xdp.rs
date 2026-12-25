@@ -97,6 +97,8 @@ pub struct Enforcer {
     drops: Option<DropSensor>,
     /// What this process blocked and for what, so a source is recorded once per block.
     pub recorded: crate::block_audit::Recorded,
+    /// Entries the block map holds; `None` when the kernel would not say.
+    capacity: Option<usize>,
 }
 
 /// Counters read from the kernel.
@@ -166,13 +168,14 @@ impl Enforcer {
         // One open of the pin: the id published in the state file is read from
         // the very map enforcement then uses, so a pin replaced at any moment,
         // even straight after, cannot make the two differ.
-        let (map, id) =
-            open_hash(MapData::from_pin(path).map_err(|e| format!("opening pin: {e}"))?)
-                .map_err(|e| format!("map is not a hash<u32,u64>: {e}"))?;
+        let data = MapData::from_pin(path).map_err(|e| format!("opening pin: {e}"))?;
+        let capacity = map_capacity(&data);
+        let (map, id) = open_hash(data).map_err(|e| format!("map is not a hash<u32,u64>: {e}"))?;
         Ok(Self {
             mode: format!("shared map {}", path.display()),
             blocked_by_us: 0,
             recorded: Default::default(),
+            capacity,
             backend: Backend::Shared { map },
             attach: None,
             shared: Some((path.to_path_buf(), id)),
@@ -237,6 +240,10 @@ impl Enforcer {
             mode: format!("own program, XDP {mode} on {iface}"),
             blocked_by_us: 0,
             recorded: Default::default(),
+            capacity: match bpf.map("blocked") {
+                Some(Map::LruHashMap(d) | Map::HashMap(d)) => map_capacity(d),
+                _ => None,
+            },
             backend: Backend::Own { bpf: Box::new(bpf) },
             attach: Some((mode.to_string(), iface.to_string())),
             shared: None,
@@ -379,22 +386,25 @@ impl Enforcer {
         until.is_some_and(|u| u == 0 || u > monotonic_ns())
     }
 
-    /// How many entries of our own map are still in force. Expired ones stay in the map
+    /// How many entries of the block map are still in force. Expired ones stay in the map
     /// until their source sends again, so this can be well under `blocked_count`.
     pub fn live_blocks(&self) -> usize {
-        let Backend::Own { bpf } = &self.backend else {
-            return 0; // a shared map's size and entries belong to its owner
-        };
         let now = monotonic_ns();
-        bpf.map("blocked")
-            .and_then(|m| BpfHashMap::<_, u32, u64>::try_from(m).ok())
-            .map(|m| {
-                m.iter()
-                    .flatten()
-                    .filter(|(_, until)| *until == 0 || *until > now)
-                    .count()
-            })
-            .unwrap_or(0)
+        let live = |until: u64| until == 0 || until > now;
+        match &self.backend {
+            Backend::Shared { map } => map.iter().flatten().filter(|e| live(e.1)).count(),
+            Backend::Own { bpf } => bpf
+                .map("blocked")
+                .and_then(|m| BpfHashMap::<_, u32, u64>::try_from(m).ok())
+                .map(|m| m.iter().flatten().filter(|e| live(e.1)).count())
+                .unwrap_or(0),
+        }
+    }
+
+    /// How many entries the block map can hold, as the kernel reports it: a shared map is
+    /// the size its owner chose.
+    pub fn capacity(&self) -> Option<usize> {
+        self.capacity
     }
 
     /// Whether what the program drops can be seen at all. False under a shared map,
@@ -896,6 +906,11 @@ fn open_hash_by_id(id: u32) -> Result<BpfHashMap<MapData, u32, u64>, String> {
     open_hash(data)
         .map(|(map, _)| map)
         .map_err(|e| format!("map id {id}: {e}"))
+}
+
+/// `max_entries`, from the same kernel call that gives a map's id and type.
+fn map_capacity(data: &MapData) -> Option<usize> {
+    data.info().ok().map(|i| i.max_entries() as usize)
 }
 
 /// An open map as a `hash<u32,u64>`, LRU or plain as the kernel says it is,

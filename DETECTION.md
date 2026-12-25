@@ -291,8 +291,10 @@ REGISTER (Authorization)     →  401 again       a rejected password. THIS is t
 
 The `401` proves that the server answered, not who asked: over UDP the request can come from a
 spoofed address. So the rejection counts only if the credential echoes a **nonce** this sensor
-saw the server send to that same address. Each source's last 64 nonces are kept, as hashes,
-for an hour after they were last issued or used. A rejection without one is counted in
+saw the server send to that same address, in a challenge that answers a request seen going the
+other way (same transaction, same two addresses, within 32 seconds); a challenge that answers
+nothing is ignored, since anyone could forge one. Each source's last 64 nonces are kept, as hashes,
+for an hour after they were last issued or used. Only `Digest` nonces count. A rejection without one is counted in
 `auth_unknown_nonce` and condemns nobody; `reg-scan` and `auth-volume` still apply to it.
 
 The first request never carries a credential; the second one does. So a `401` is only
