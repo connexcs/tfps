@@ -340,11 +340,12 @@ impl Store {
     }
 
     /// The feed addresses still worth applying. `since` bounds how stale an entry may be —
-    /// APIBAN is a rolling list of hotspots, not a permanent verdict on an address.
+    /// APIBAN is a rolling list of hotspots, not a permanent verdict on an address. Newest
+    /// first, so that a caller with room for only some keeps the freshest.
     pub fn apiban_since(&self, since: u32) -> Result<Vec<Ipv4Addr>, String> {
         let mut st = self
             .conn
-            .prepare("SELECT ip FROM apiban_ip WHERE ts >= ?1")
+            .prepare("SELECT ip FROM apiban_ip WHERE ts >= ?1 ORDER BY ts DESC")
             .map_err(|e| format!("reading apiban_ip: {e}"))?;
         let rows = st
             .query_map(params![since], |r| r.get::<_, String>(0))
@@ -1277,9 +1278,9 @@ mod tests {
         let now = 100 * day;
         {
             let mut s = Store::open(&path).unwrap();
-            s.apiban_add(&[Ipv4Addr::new(45, 134, 144, 130)], now - 2 * day)
-                .unwrap();
             s.apiban_add(&[Ipv4Addr::new(185, 243, 5, 75)], now - 30 * day)
+                .unwrap();
+            s.apiban_add(&[Ipv4Addr::new(45, 134, 144, 130)], now - 2 * day)
                 .unwrap();
         }
         let s = Store::open(&path).unwrap();
@@ -1290,9 +1291,12 @@ mod tests {
             "stale entries stay out"
         );
         assert_eq!(
-            s.apiban_since(0).unwrap().len(),
-            2,
-            "but they are still on file"
+            s.apiban_since(0).unwrap(),
+            vec![
+                Ipv4Addr::new(45, 134, 144, 130),
+                Ipv4Addr::new(185, 243, 5, 75)
+            ],
+            "but they are still on file, newest first"
         );
         assert_eq!(s.apiban_prune(now - 7 * day), 1);
         assert_eq!(

@@ -438,6 +438,17 @@ integration never comes back protecting nothing), and honours `ignoreip`. The ke
 only from the config file (installed `0600`); it is deliberately not a command-line flag,
 because argv is visible to local users and shell history.
 
+The feed is trusted only so far:
+
+- At most **20,000** of its addresses are held at once, restored ones included, so it cannot
+  push the daemon's own blocks out of the 65,536-entry map. At the limit the journal shows one
+  `ALARM`, polling goes on every five minutes, and the feed resumes where it stopped as its
+  older entries expire.
+- Addresses that are not public unicast (private, loopback, CGNAT, multicast, documentation
+  and other reserved ranges) are refused, and counted in the `APIBAN: … condemned` line.
+- With nothing to apply it (`--no-enforce`, or XDP did not attach) the feed is **not fetched**,
+  and the start-up report says so.
+
 ---
 
 ## Building

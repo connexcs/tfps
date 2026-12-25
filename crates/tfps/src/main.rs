@@ -31,10 +31,8 @@ use tfps_core::novelty::Timestamp;
 /// Where the APIBAN resume point is kept between runs.
 const APIBAN_ID_KEY: &str = "apiban_id";
 
-/// How long a feed address stays applied. APIBAN is a rolling list of hotspots, not a
-/// permanent verdict, and an address that left the feed a week ago has probably been
-/// cleaned up or reassigned.
-const APIBAN_RETENTION_SECS: u32 = 7 * 24 * 3600;
+/// How long a feed address stays applied.
+const APIBAN_RETENTION_SECS: u32 = apiban::RETENTION_SECS;
 
 /// A generous MTU: SIP over UDP rarely exceeds this, and what does gets fragmented.
 const BUF: usize = 65_536;
@@ -861,19 +859,6 @@ fn main() -> ExitCode {
     let mut buf = vec![0u8; BUF];
     let mut last_report = start.0;
     let mut seen_ports: BTreeMap<u16, u64> = BTreeMap::new();
-    // APIBAN on its own thread: HTTP never touches the packet path. It was the synchronous
-    // `rest_get()` per INVITE that capped the 2023 TFPS at ~26 calls/s.
-    let apiban_rx = args.apiban_key.as_ref().map(|k| {
-        // Resume where the last run stopped. Without this the whole feed is refetched on
-        // every restart — the module documents the resume, so not wiring it up would have
-        // been a promise kept only in a comment.
-        let resume = db.as_ref().and_then(|s| s.meta_get(APIBAN_ID_KEY));
-        match &resume {
-            Some(id) => say!("  APIBAN            : enabled, resuming from id {id}"),
-            None => say!("  APIBAN            : enabled, first sync (whole feed)"),
-        }
-        apiban::spawn(k.clone(), resume)
-    });
 
     // Load the known-good registered peers first, so the APIBAN restore below never blocks
     // one. This runs in prevention mode too — it is perimeter state, not behavioural.
@@ -901,12 +886,15 @@ fn main() -> ExitCode {
     // the feed cursor only moves forward, so without this the integration would come back
     // up protecting nothing — and would look perfectly healthy while doing it.
     let mut apiban_total = 0u64;
+    let resume = db.as_ref().and_then(|s| s.meta_get(APIBAN_ID_KEY));
+    let mut feed = apiban::Feed::new(resume.as_deref());
     if args.apiban_key.is_some() {
         if let (Some(s), Some(e)) = (db.as_ref(), enforcer.as_mut()) {
             match s.apiban_since(start.0.saturating_sub(APIBAN_RETENTION_SECS)) {
                 Ok(ips) => {
+                    let stored = feed.restore(ips, start.0);
                     let (mut restored, mut failed) = (0u64, 0u64);
-                    for ip in ips {
+                    for ip in stored.ips {
                         if ignoreip.exempt(ip).is_some() || engine.is_known_peer(ip, start) {
                             continue;
                         }
@@ -924,14 +912,50 @@ fn main() -> ExitCode {
                     if restored > 0 {
                         say!("  APIBAN restored   : {restored} addresses from the last 7 days");
                     }
+                    if stored.refused > 0 {
+                        say!(
+                            "  APIBAN refused    : {} stored addresses are not public ones",
+                            stored.refused
+                        );
+                    }
                     if failed > 0 {
                         eprintln!("ALARM: {failed} APIBAN addresses could not be restored");
+                    }
+                    if stored.over > 0 {
+                        eprintln!(
+                            "ALARM: {} stored APIBAN addresses were not restored: the limit is {}",
+                            stored.over,
+                            apiban::MAX_HELD
+                        );
                     }
                 }
                 Err(err) => eprintln!("WARNING: could not restore the APIBAN list: {err}"),
             }
         }
     }
+    // APIBAN on its own thread: HTTP never touches the packet path. It was the synchronous
+    // `rest_get()` per INVITE that capped the 2023 TFPS at ~26 calls/s. After the restore,
+    // because what was restored counts against the feed's ceiling.
+    let apiban_rx = args.apiban_key.as_ref().and_then(|k| {
+        // Resume where the last run stopped. Without this the whole feed is refetched on
+        // every restart — the module documents the resume, so not wiring it up would have
+        // been a promise kept only in a comment.
+        if enforcer.is_none() {
+            say!("  APIBAN            : NOT fetched, there is no enforcement to apply it");
+        } else {
+            match resume.as_deref() {
+                Some(id) if apiban::valid_id(id) => {
+                    say!("  APIBAN            : enabled, resuming from id {id}");
+                }
+                Some(_) => {
+                    eprintln!("WARNING: the stored APIBAN resume point is not a number; ignored");
+                    say!("  APIBAN            : enabled, starting over (whole feed)");
+                }
+                None => say!("  APIBAN            : enabled, first sync (whole feed)"),
+            }
+        }
+        apiban::spawn(k.clone(), feed, enforcer.is_some())
+    });
 
     let mut nothing_seen_warned = false;
     let mut db = db;
@@ -1132,9 +1156,10 @@ fn main() -> ExitCode {
             }
         }
 
-        // APIBAN batches, if any. Non-blocking: it only drains what has already arrived.
+        // An APIBAN batch, if any. Non-blocking, and one small batch per pass, so a large
+        // sync is spread between packets instead of holding them up.
         if let (Some(rx), Some(e)) = (apiban_rx.as_ref(), enforcer.as_mut()) {
-            while let Ok(batch) = rx.try_recv() {
+            if let Ok(batch) = rx.try_recv() {
                 // Persist the resume point before the addresses: refetching a batch is
                 // harmless, whereas losing the id means starting the feed over.
                 if let (Some(id), Some(s)) = (&batch.next_id, db.as_ref()) {
@@ -1168,7 +1193,7 @@ fn main() -> ExitCode {
                 // failure. A feed that condemns nothing while reporting a total is
                 // an integration that looks healthy and protects nothing. One line
                 // per batch, as the boot-time restore does: a missing or full map
-                // fails every address in a 5,000-entry batch the same way, and a
+                // fails every address in a batch the same way, and a
                 // burst that size would drown the alarms that matter more.
                 if let Some((first_ip, first_err)) = applied.failed.first() {
                     eprintln!(
@@ -1177,11 +1202,13 @@ fn main() -> ExitCode {
                         batch.ips.len()
                     );
                 }
-                if applied.blocked > 0 {
+                if applied.blocked > 0 || batch.refused > 0 {
                     apiban_total += applied.blocked;
                     say!(
-                        "APIBAN: {} addresses condemned (total {apiban_total})",
-                        applied.blocked
+                        "APIBAN: {} addresses condemned (total {apiban_total}), {} refused as \
+                         not public",
+                        applied.blocked,
+                        batch.refused
                     );
                 }
             }
