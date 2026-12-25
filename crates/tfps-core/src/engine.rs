@@ -21,7 +21,7 @@ use crate::dialplan::{DialPlan, InternationalDigits};
 use crate::novelty::Timestamp;
 use crate::perimeter::{
     AuthAttempts, AuthFailures, IssuedNonces, NoiseFilter, RegProbes, AUTH_FAILURE_WINDOW_SECS,
-    AUTH_WINDOW_SECS,
+    AUTH_WINDOW_SECS, NONCE_TTL_SECS,
 };
 use crate::sip::{self, Message, Method};
 
@@ -357,41 +357,42 @@ impl PendingAuth {
     }
 }
 
-/// How many requests one generation of `SentRequests` holds. Flushing both takes thousands
-/// of requests between one request and its answer, and costs an undercount, never a block.
-const SENT_PER_GENERATION: usize = 16_384;
+/// How many keys one generation of `RecentKeys` holds. Flushing them takes thousands of
+/// packets, and costs an undercount, never a block.
+const RECENT_PER_GENERATION: usize = 16_384;
 
-/// `(source, destination, hash of the transaction key)`.
-type SentKey = (Ipv4Addr, Ipv4Addr, u64);
+/// `(source, destination, hash)`.
+type RecentKey = (Ipv4Addr, Ipv4Addr, u64);
 
-/// Requests seen recently, with or without a credential, so that a challenge can be matched
-/// to the one it answers.
+/// What must be remembered about sources that may deserve no `PeerState`: the requests seen
+/// recently, with or without a credential, so that a challenge can be matched to the one it
+/// answers, and the nonces sent to sources that have not used one yet.
 ///
 /// Apart from `PendingAuth` on purpose. That list holds 32 credentialed transactions per
 /// peer, which requests without one would crowd out, and it needs a `PeerState`, which an
 /// unanswered request from a possibly spoofed source should not create. Two generations
 /// bound the memory without a sweep: when `recent` is full it replaces `old`.
 #[derive(Debug, Default)]
-struct SentRequests {
-    recent: HashMap<SentKey, u32>,
-    old: HashMap<SentKey, u32>,
+struct RecentKeys {
+    recent: HashMap<RecentKey, u32>,
+    old: HashMap<RecentKey, u32>,
 }
 
-impl SentRequests {
-    fn note(&mut self, key: SentKey, now: u32) {
-        if self.recent.len() >= SENT_PER_GENERATION && !self.recent.contains_key(&key) {
+impl RecentKeys {
+    fn note(&mut self, key: RecentKey, now: u32) {
+        if self.recent.len() >= RECENT_PER_GENERATION && !self.recent.contains_key(&key) {
             self.old = std::mem::take(&mut self.recent);
         }
         self.recent.insert(key, now);
     }
 
-    /// Was this request seen, and can it still be answered? It stays: a server that keeps
-    /// no transaction state answers each retransmission, and may use a new nonce each time.
-    fn expects(&self, key: &SentKey, now: u32) -> bool {
+    /// Was this noted less than `ttl` seconds ago? It stays: a server that keeps no
+    /// transaction state answers each retransmission, and may use a new nonce each time.
+    fn within(&self, key: &RecentKey, now: u32, ttl: u32) -> bool {
         self.recent
             .get(key)
             .or_else(|| self.old.get(key))
-            .is_some_and(|at| now.saturating_sub(*at) < PENDING_TTL_SECS)
+            .is_some_and(|at| now.saturating_sub(*at) < ttl)
     }
 }
 
@@ -409,7 +410,10 @@ struct Observation<'a> {
 pub struct Engine {
     peers: HashMap<Ipv4Addr, PeerState>,
     /// Requests a digest challenge may still answer.
-    sent: SentRequests,
+    sent: RecentKeys,
+    /// Nonces sent to sources with no `PeerState`, as `(source, unspecified, hash)`. Kept
+    /// here so that a challenge creates no state that the request it answers did not.
+    unclaimed_nonces: RecentKeys,
     /// The benign hypotheses and priors every source is judged against. Starts at the
     /// cold-start defaults and is refined from the deployment's own aggregate traffic
     /// during the learning window — see `recalibrate`.
@@ -444,7 +448,8 @@ impl Engine {
     pub fn new(default_plan: DialPlan, mode: Mode) -> Self {
         Self {
             peers: HashMap::new(),
-            sent: SentRequests::default(),
+            sent: RecentKeys::default(),
+            unclaimed_nonces: RecentKeys::default(),
             default_plan,
             mode,
             params: Params::default(),
@@ -713,9 +718,9 @@ impl Engine {
     /// Requests are noted as they are read, and the capture hands over incoming frames before
     /// outgoing ones, so a request is here before the challenge it provoked.
     ///
-    /// It creates the peer when needed: the first request of a login may be an INVITE with
-    /// no credential, which leaves no state, and a nonce missed there could be used for a
-    /// whole run of guesses that would never count.
+    /// The first request of a login may be an INVITE with no credential, which leaves no peer
+    /// state. Its nonce is kept in `unclaimed_nonces`: missed, it could be used for a whole
+    /// run of guesses that would never count.
     fn remember_challenge(
         &mut self,
         peer: Ipv4Addr,
@@ -731,20 +736,18 @@ impl Engine {
         // An unspecified destination is a caller that knew only one address (`observe`).
         if ![responder, Ipv4Addr::UNSPECIFIED]
             .iter()
-            .any(|to| self.sent.expects(&(peer, *to, id), now.0))
+            .any(|to| self.sent.within(&(peer, *to, id), now.0, PENDING_TTL_SECS))
         {
             return;
         }
-        if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&peer) {
-            return;
-        }
-        let st = self.peers.entry(peer).or_insert_with(|| PeerState {
-            dial_plan: self.default_plan.clone(),
-            anomaly: SourceAnomaly::new(&self.params),
-            ..Default::default()
-        });
+        let mut st = self.peers.get_mut(&peer);
+        let unclaimed = &mut self.unclaimed_nonces;
         sip::for_each_nonce(payload, &["WWW-Authenticate", "Proxy-Authenticate"], |n| {
-            st.nonces.issued(IssuedNonces::hash(n), now.0)
+            let id = IssuedNonces::hash(n);
+            match st.as_mut() {
+                Some(st) => st.nonces.issued(id, now.0),
+                None => unclaimed.note((peer, Ipv4Addr::UNSPECIFIED, id), now.0),
+            }
         });
     }
 
@@ -843,6 +846,12 @@ impl Engine {
                 // delivered to this address does prove it. `stale=true` needs no special
                 // case: it delivers a fresh nonce, and the success that follows clears the
                 // count.
+                for id in &echoed {
+                    let key = (peer, Ipv4Addr::UNSPECIFIED, *id);
+                    if self.unclaimed_nonces.within(&key, now.0, NONCE_TTL_SECS) {
+                        st.nonces.issued(*id, now.0);
+                    }
+                }
                 if st.nonces.echoed(&echoed, now.0) {
                     let (n, exceeded) =
                         st.auth_failures
@@ -1985,6 +1994,7 @@ mod tests {
         let mut e = engine();
         e.observe_packet(switch(), peer(), &response(1, 401), t(0));
         assert_eq!(e.peer_count(), 0);
+        assert!(e.unclaimed_nonces.recent.is_empty());
         // Nor does one that arrives after its transaction is over.
         let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
         e.observe_packet(peer(), switch(), &invite_n(1, "1000"), t(0));
@@ -1995,18 +2005,19 @@ mod tests {
         );
         e.observe_packet(switch(), peer(), &response(1, 407), t(PENDING_TTL_SECS));
         assert_eq!(e.peer_count(), 0);
+        assert!(e.unclaimed_nonces.recent.is_empty());
     }
 
     #[test]
-    fn unanswered_requests_are_tracked_in_bounded_memory() {
-        let mut s = SentRequests::default();
+    fn sources_without_state_are_tracked_in_bounded_memory() {
+        let mut s = RecentKeys::default();
         let key = |i: u32| (Ipv4Addr::from(i), switch(), 7);
         for i in 0..100_000 {
             s.note(key(i), 0);
         }
-        assert!(s.recent.len() + s.old.len() <= 2 * SENT_PER_GENERATION);
-        assert!(s.expects(&key(99_999), 1));
-        assert!(!s.expects(&key(0), 1));
+        assert!(s.recent.len() + s.old.len() <= 2 * RECENT_PER_GENERATION);
+        assert!(s.within(&key(99_999), 1, 32));
+        assert!(!s.within(&key(0), 1, 32));
     }
 
     #[test]
@@ -2045,6 +2056,34 @@ mod tests {
             exchange(&mut e, 6, true, 401, 6),
             Decision::AuthFailure { failures: 5 }
         );
+    }
+
+    #[test]
+    fn a_challenged_source_without_a_credential_takes_no_peer_slot() {
+        // Only a REGISTER or a credential creates peer state. A scan of unauthenticated
+        // INVITEs, each answered 407, must not fill the peer table.
+        let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+        for i in 0..100u32 {
+            let src = Ipv4Addr::from(0xc633_6400 + i);
+            e.observe_packet(src, switch(), &invite_n(1, "1000"), t(0));
+            e.observe_packet(switch(), src, &response(1, 407), t(0));
+        }
+        assert_eq!(e.peer_count(), 0);
+        // The nonce still counts for the source it was sent to, however late the guessing
+        // starts.
+        let src = Ipv4Addr::from(0xc633_6405);
+        let last = (2..=6).map(|n| {
+            e.observe_packet(src, switch(), &register(n, true), t(1800));
+            e.observe_packet(switch(), src, &response(n, 401), t(1800))
+                .1
+        });
+        assert_eq!(last.last(), Some(Decision::AuthFailure { failures: 5 }));
+        assert_eq!(e.stats.auth_unknown_nonce, 0);
+        // And for no other source.
+        let other = Ipv4Addr::new(203, 0, 113, 5);
+        e.observe_packet(other, switch(), &register(2, true), t(1800));
+        e.observe_packet(switch(), other, &response(2, 401), t(1800));
+        assert_eq!(e.stats.auth_unknown_nonce, 1);
     }
 
     #[test]

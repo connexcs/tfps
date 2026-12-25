@@ -287,7 +287,9 @@ impl NoiseFilter {
                     "--" => has_sql_comment(user),
                     "union" => find_word(user, "union")
                         .is_some_and(|end| find_word(&user[end..], "select").is_some()),
-                    "select" => user.contains("(select") || user.contains("%28select"),
+                    "select" => ["(select", "%28select"]
+                        .iter()
+                        .any(|w| find_word(user, w).is_some()),
                     _ => lower.contains(pat),
                 };
                 if hit {
@@ -1062,6 +1064,8 @@ mod tests {
             "sip:credit-union@pbx.example.com",
             "sip:select@pbx.example.com",
             "sip:reunion.selected@pbx.example.com",
+            "sip:team(selective)@pbx.example.com",
+            "sip:team%28selection%29@pbx.example.com",
         ] {
             assert_eq!(f.injection_in_uri(&[Some(uri)]), None, "{uri}");
         }
@@ -1075,6 +1079,7 @@ mod tests {
             "sip:1%20union%20all%20select%201@h",
             "sip:1+UNION/**/SELECT+1@h",
             "sip:1 or (select 1)@h",
+            "sip:1+or+%28SELECT%201%29@h",
             "sip:adminxn--@h",
             "sip:1001@h'x",
         ] {
