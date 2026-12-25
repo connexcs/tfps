@@ -191,9 +191,18 @@ require_trusted_checkout() {
 unpack_tarball() {
     # $1: tarball path. Layout: tfps-x86_64-linux-musl/{tfps,tfps_ctl,ebpf/,packaging/}
     mkdir -p "$TMP/rel"
+    # Only plain files and directories, under relative paths. A link in the archive
+    # would have what follows read, and install as root, a file from outside it, and
+    # unpacking through one could write outside $TMP. Checked on the listing, before
+    # anything is unpacked, and again on what was unpacked.
+    tar -tvzf "$1" > "$TMP/listing" || die "could not read the tarball"
+    awk '{ c = substr($0, 1, 1); if (c != "-" && c != "d") bad = 1 } END { exit bad }' "$TMP/listing" \
+        || die "the tarball contains a link or a special file; refusing it"
+    tar -tzf "$1" > "$TMP/names" || die "could not read the tarball"
+    if grep -Eq '^/|(^|/)\.\.(/|$)' "$TMP/names"; then
+        die "the tarball contains a path that leaves it; refusing it"
+    fi
     tar -xzf "$1" -C "$TMP/rel" || die "could not unpack the tarball"
-    # Only plain files and directories: a link in the archive would have what follows
-    # read, and install as root, a file from outside it.
     odd=$(find "$TMP/rel" ! -type f ! -type d -print -quit) || die "could not check the tarball"
     [ -z "$odd" ] || die "the tarball contains ${odd#"$TMP/rel/"}, which is neither a file nor a directory; refusing it"
     SRC="$TMP/rel/$ASSET"
