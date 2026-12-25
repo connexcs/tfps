@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod apiban;
+pub mod block_audit;
 pub mod capture;
 pub mod config;
 pub mod ctl;

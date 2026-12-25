@@ -481,6 +481,100 @@ pub fn parse_request(buf: &[u8]) -> Option<Request<'_>> {
     Some(req)
 }
 
+/// Visits every digest `nonce` in the headers named by `names`.
+///
+/// It reads the raw datagram rather than a parsed message because it must see **all** the
+/// copies: a server may issue one challenge per algorithm (RFC 8760), and a request may
+/// carry `Authorization` and `Proxy-Authorization` together, of which `Request` keeps the
+/// first. It is deliberately tolerant (folding, `\n` line ends, spaces round `=`, bytes
+/// that are not UTF-8): a nonce missed here is a rejected password that is not counted.
+pub fn for_each_nonce(buf: &[u8], names: &[&str], mut visit: impl FnMut(&[u8])) {
+    let mut wanted = false;
+    let mut value: Vec<u8> = Vec::new();
+    let mut lines = buf
+        .split(|b| *b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
+        .skip_while(|l| l.is_empty())
+        .skip(1); // the request or status line
+    loop {
+        // The blank line ends the headers; the body never carries a credential.
+        let line = lines.next().filter(|l| !l.is_empty());
+        if let Some(rest) = line.filter(|l| matches!(l[0], b' ' | b'\t')) {
+            if wanted {
+                value.push(b' ');
+                value.extend_from_slice(rest);
+            }
+            continue;
+        }
+        if wanted {
+            nonces_in(&value, &mut visit);
+        }
+        let Some(line) = line else { return };
+        value.clear();
+        wanted = false;
+        if let Some(colon) = line.iter().position(|b| *b == b':') {
+            let name = line[..colon].trim_ascii();
+            wanted = names
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n.as_bytes()));
+            if wanted {
+                value.extend_from_slice(&line[colon + 1..]);
+            }
+        }
+    }
+}
+
+/// The `nonce` parameters of one `Digest name="value", ...` header value.
+///
+/// Only those under the `Digest` scheme. A `nonce` in Basic or Bearer credentials is not one
+/// the server compares, so echoing it there is not an answer to a challenge. One header may
+/// list challenges of several schemes; a word before the parameter name starts the next.
+///
+/// Commas and equals signs inside a quoted string are text, so a `username` that spells
+/// out `nonce=` is not one; `cnonce` is a different parameter.
+fn nonces_in(value: &[u8], visit: &mut impl FnMut(&[u8])) {
+    let (mut name, mut val) = (Vec::new(), Vec::new());
+    let (mut quoted, mut in_value, mut digest) = (false, false, false);
+    let mut bytes = value.iter().copied();
+    loop {
+        let b = bytes.next();
+        match b {
+            Some(b'"') => quoted = !quoted,
+            Some(b'\\') if quoted => val.extend(bytes.next()),
+            Some(c) if quoted => val.push(c),
+            None | Some(b',') => {
+                let mut words = name
+                    .split(|c: &u8| c.is_ascii_whitespace())
+                    .filter(|w| !w.is_empty());
+                let (first, second) = (words.next(), words.next());
+                // `scheme`, `scheme name=` or `name=`.
+                let (scheme, param) = match (first, second) {
+                    (Some(s), Some(p)) => (Some(s), Some(p)),
+                    (s, None) if !in_value => (s, None),
+                    (p, _) => (None, p),
+                };
+                if let Some(s) = scheme {
+                    digest = s.eq_ignore_ascii_case(b"Digest");
+                }
+                let v = val.trim_ascii();
+                let is_nonce = param.is_some_and(|p| p.eq_ignore_ascii_case(b"nonce"));
+                if digest && is_nonce && !v.is_empty() {
+                    visit(v);
+                }
+                name.clear();
+                val.clear();
+                in_value = false;
+                if b.is_none() {
+                    return;
+                }
+            }
+            Some(b'=') if !in_value => in_value = true,
+            Some(c) if in_value => val.push(c),
+            Some(c) => name.push(c),
+        }
+    }
+}
+
 /// Joins one folded continuation (RFC 3261 §7.3.1) into the previous header value.
 fn append<'a>(field: &mut Option<Cow<'a, str>>, part: &str) {
     if let Some(v) = field {
@@ -495,6 +589,59 @@ fn append<'a>(field: &mut Option<Cow<'a, str>>, part: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nonces(msg: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        for_each_nonce(msg, &["Authorization", "Proxy-Authorization"], |n| {
+            out.push(String::from_utf8_lossy(n).into_owned())
+        });
+        out
+    }
+
+    #[test]
+    fn every_nonce_of_every_credential_header_is_read() {
+        let msg = b"\r\nREGISTER sip:pbx SIP/2.0\r\n\
+            authorization : Digest username=\"a, nonce=\\\"no\\\"\", cnonce=\"no\", NONCE = \"one\"\r\n\
+            Proxy-Authorization: Digest nonce=two,\r\n realm=\"x\",\r\n\tnonce=\"three==\"\n\
+            Subject: nonce=\"no\" \xff\r\n\
+            WWW-Authenticate: Digest nonce=\"no\"\r\n\r\n\
+            Authorization: Digest nonce=\"no\"\r\n";
+        assert_eq!(nonces(msg), ["one", "two", "three=="]);
+    }
+
+    #[test]
+    fn only_digest_nonces_are_read() {
+        for (h, want) in [
+            ("Basic nonce=\"no\"", &[][..]),
+            ("Basic dXNlcjpw==, nonce=no", &[]),
+            ("Bearer realm=\"x\", nonce=\"no\"", &[]),
+            ("Bearer eyJ, nonce=no", &[]),
+            ("nonce=no", &[]),
+            ("dIgEsT nonce=yes", &["yes"]),
+            (
+                "Digest realm=\"a\", nonce=\"1\", Negotiate, nonce=\"no\", Digest nonce=\"2\"",
+                &["1", "2"],
+            ),
+        ] {
+            let msg = format!("REGISTER sip:pbx SIP/2.0\r\nAuthorization: {h}\r\n\r\n");
+            assert_eq!(nonces(msg.as_bytes()), want, "{h}");
+        }
+    }
+
+    #[test]
+    fn a_header_without_a_nonce_yields_none() {
+        for h in [
+            "",
+            "Authorization:",
+            "Authorization: Basic dXNlcjpw",
+            "Authorization: Digest nonce=\"\"",
+            "Authorization: Digest username=\"unterminated, nonce=x",
+        ] {
+            let msg = format!("REGISTER sip:pbx SIP/2.0\r\n{h}\r\n\r\n");
+            assert!(nonces(msg.as_bytes()).is_empty(), "{h}");
+        }
+        assert!(nonces(b"").is_empty());
+    }
 
     const INVITE: &str = concat!(
         "INVITE sip:9011252612345678@pbx.example.com SIP/2.0\r\n",

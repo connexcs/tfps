@@ -994,7 +994,14 @@ pub fn manual_record(
     ctx: &Ctx,
     wanted: &std::collections::HashSet<Ipv4Addr>,
 ) -> std::collections::HashMap<Ipv4Addr, crate::manual_log::ManualAction> {
-    let found = crate::manual_log::latest_for(&manual_dir(ctx), wanted);
+    let dir = match manual_dir(ctx) {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("WARNING: the manual-action record was not read: {e}");
+            return Default::default();
+        }
+    };
+    let found = crate::manual_log::latest_for(&dir, wanted);
     if found.unreadable > 0 {
         eprintln!(
             "WARNING: {} line(s) of the manual-action record could not be read",
@@ -1006,12 +1013,19 @@ pub fn manual_record(
 
 /// The record directory: `manual_log_dir` from the configuration file, else the
 /// database's directory; the same rule the daemon uses.
-pub fn manual_dir(ctx: &Ctx) -> std::path::PathBuf {
+///
+/// A broken file is an error: it may name another directory, and a record written to or
+/// read from the default one would be the wrong record.
+pub fn manual_dir(ctx: &Ctx) -> Result<std::path::PathBuf, String> {
     let configured = match crate::config::load(&ctx.config) {
         crate::config::Loaded::File(c, _) => c.manual_log_dir,
-        _ => None,
+        crate::config::Loaded::Absent => None,
+        crate::config::Loaded::Broken(e) => return Err(format!("invalid configuration: {e}")),
     };
-    crate::manual_log::resolve_dir(configured.as_deref(), &ctx.db)
+    Ok(crate::manual_log::resolve_dir(
+        configured.as_deref(),
+        &ctx.db,
+    ))
 }
 
 /// Write `actions` to the record, and say so on stderr when that fails.
@@ -1024,7 +1038,8 @@ pub fn record_manual(ctx: &Ctx, actions: &[crate::manual_log::ManualAction]) {
         return;
     }
     let mode = crate::manual_log::mode_of(&ctx.db);
-    if let Err(e) = crate::manual_log::append(&manual_dir(ctx), actions, mode) {
+    let written = manual_dir(ctx).and_then(|dir| crate::manual_log::append(&dir, actions, mode));
+    if let Err(e) = written {
         eprintln!(
             "WARNING: {} manual action(s) took effect but were not recorded: {e}",
             actions.len()

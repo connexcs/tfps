@@ -59,12 +59,43 @@ static INJECTION: &[&str] = &[
     "select", ";", // command separator outside a parameter
 ];
 
+/// Parameters that legitimately sit in the **user part** of a SIP URI, because a `tel:` URI
+/// converted to SIP carries its parameters there (RFC 3261 §19.1.6).
+///
+/// RFC 3966 (`ext`, `isub`, `phone-context`), RFC 4694 number portability (`npdi`, `rn`,
+/// `rn-context`, `cic`, `cic-context`), RFC 4904 trunk groups (`tgrp`, `trunk-context`), RFC
+/// 4715 (`isub-encoding`), RFC 4759 (`enumdi`), RFC 2806 (`postd`, `tsp`), and the carrier
+/// ones in common use: calling-party category and line type (`cpc`, `oli`, `isup-oli`),
+/// STIR/SHAKEN (`verstat`) and destination trunk group (`dtg`).
+static USER_PARAMS: &[&str] = &[
+    "ext",
+    "isub",
+    "phone-context",
+    "npdi",
+    "rn",
+    "rn-context",
+    "cic",
+    "cic-context",
+    "tgrp",
+    "trunk-context",
+    "isub-encoding",
+    "enumdi",
+    "postd",
+    "tsp",
+    "cpc",
+    "oli",
+    "isup-oli",
+    "verstat",
+    "dtg",
+];
+
 /// Scanner **identities** — markers that give a scanning source away in its `From`, `To`,
 /// `Contact` or Request-URI, not in its `User-Agent`. Two kinds live here: research scanners
 /// that **self-identify** (Censys, Shodan, LeakIX and friends publish who they are so people
 /// can opt out — a real caller is never `@censys.io`), and tool/service domains that only a
-/// scanner uses. Matched case-insensitively as a substring, so `censysinspect@censys.io`
-/// and `<sip:...@sip5060.net>` are both caught.
+/// scanner uses. Matched case-insensitively as whole words of the URI's `user@host`, so
+/// `censysinspect@censys.io` and `<sip:...@sip5060.net>` are both caught, and a caller named
+/// Tiwari is not `iwar`.
 ///
 /// The bar for adding one: it must not appear in legitimate traffic. Domains and tool names
 /// clear it; a bare word like `test` or an extension like `100` does not, and is left out.
@@ -232,27 +263,36 @@ impl NoiseFilter {
     ///
     /// Nor is it applied to the whole message: `Via`, `User-Agent` and the SDP body contain
     /// legitimate characters that would match by accident.
+    ///
+    /// Within the address, the patterns no address contains (quotes, escapes) count
+    /// anywhere. The rest are ordinary text in the wrong place, so they are read as an
+    /// attack only in the user part, and only in the shape an attack has:
+    ///
+    /// - `;` unless what follows is a known `tel:` parameter (`USER_PARAMS`);
+    /// - `--` unless it is the `xn--` of an internationalised domain (`;phone-context=`);
+    /// - `union` and `select` as whole words, in that order, or `(select`. One such word
+    ///   alone is a name (`credit-union@`, `select@`).
     pub fn injection_in_uri(&mut self, uris: &[Option<&str>]) -> Option<&'static str> {
         for raw in uris.iter().flatten() {
             let Some(addr) = uri_addr(raw) else {
                 continue;
             };
             let lower = addr.to_ascii_lowercase();
+            // An address with no `@` is a host (`REGISTER sip:pbx`), or a bare `tel:`
+            // number: neither has a user part to inject into.
+            let user = lower.split_once('@').map_or("", |(user, _)| user);
             for pat in INJECTION {
-                // `;` is legitimate as a SIP URI parameter separator (`;tag=`,
-                // `;transport=`), so it only counts inside the **user part**.
-                // `;` is a legitimate URI parameter separator, so it only counts inside
-                // the user part — before the `@`. `uri_addr` has already removed the
-                // display name and stopped at the first `;`, so a `;` present here is one
-                // the attacker put in the user part.
-                if *pat == ";" {
-                    if addr.split('@').next().is_some_and(|u| u.contains(';')) {
-                        self.injections += 1;
-                        return Some(pat);
-                    }
-                    continue;
-                }
-                if lower.contains(pat) {
+                let hit = match *pat {
+                    ";" => user.split(';').skip(1).any(|p| !is_user_param(p)),
+                    "--" => has_sql_comment(user),
+                    "union" => find_word(user, "union")
+                        .is_some_and(|end| find_word(&user[end..], "select").is_some()),
+                    "select" => ["(select", "%28select"]
+                        .iter()
+                        .any(|w| find_word(user, w).is_some()),
+                    _ => lower.contains(pat),
+                };
+                if hit {
                     self.injections += 1;
                     return Some(pat);
                 }
@@ -273,20 +313,35 @@ impl NoiseFilter {
 
     /// Does any field (`From`, `To`, `Contact`, Request-URI) carry a known scanner identity?
     ///
+    /// Only the URI's own `user@host` is read, and a marker must be a whole word of it. The
+    /// display name and the parameters (`;tag=`) are chosen by whoever places the call, or
+    /// are random, while the source that would be blocked is the trunk that relayed it.
+    ///
     /// Applies to **every method** — scanners announce themselves in `OPTIONS` as readily as
     /// in `INVITE` — and catches the self-identifying research scanners the user-agent list
     /// misses, because their tell is the domain, not the UA (Censys, Shodan, LeakIX…).
     pub fn scanner_id(&mut self, fields: &[Option<&str>]) -> Option<&'static str> {
         for field in fields.iter().flatten() {
-            let lower = field.to_ascii_lowercase();
+            let Some(addr) = uri_addr(field) else {
+                continue;
+            };
+            let addr = match addr.split_once('@') {
+                Some((user, host)) => {
+                    let user = user.split(';').next().unwrap_or("");
+                    let host = host.split('?').next().unwrap_or("");
+                    format!("{user}@{host}")
+                }
+                None => addr.split('?').next().unwrap_or("").to_string(),
+            };
+            let lower = addr.to_ascii_lowercase();
             for id in SCANNER_IDS {
-                if lower.contains(id) {
+                if find_word(&lower, id).is_some() {
                     self.scanner_hits += 1;
                     return Some(id);
                 }
             }
             for id in &self.extra_scanners {
-                if lower.contains(id.as_str()) {
+                if find_word(&lower, id).is_some() {
                     self.scanner_hits += 1;
                     return Some("<file>");
                 }
@@ -546,6 +601,74 @@ impl AuthFailures {
     }
 }
 
+/// How many issued nonces are remembered per source.
+///
+/// Above `AUTH_ATTEMPTS_TO_BLOCK`, so a client that collects challenges in parallel and
+/// answers them later trips the volume backstop before its nonces are forgotten. Sixteen
+/// bytes each, and only sources that are challenged that often hold them all.
+pub const NONCES_PER_PEER: usize = 64;
+
+/// How long a nonce is remembered after it was last issued or used, in seconds.
+///
+/// Servers expire theirs in 30 to 300 s, but a phone may first reuse the one from its
+/// previous registration, up to an hour earlier.
+pub const NONCE_TTL_SECS: u32 = 3600;
+
+/// The digest nonces a server recently sent to one source, as hashes.
+///
+/// This is what ties a rejected credential to the address it claims to come from: the
+/// challenge is delivered to that address, so whoever echoes its nonce received it. A
+/// spoofer does not. The strength is the server's: one that hands the same nonce to
+/// several clients (derived from the time alone, for example) lets one of them echo what
+/// another was sent.
+#[derive(Debug, Default)]
+pub struct IssuedNonces {
+    /// `(hash, last issued or used)`, least recently touched first.
+    seen: Vec<(u64, u32)>,
+}
+
+impl IssuedNonces {
+    /// The form nonces are kept and compared in. A nonce has no agreed length limit.
+    pub fn hash(nonce: &[u8]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        h.write(nonce);
+        h.finish()
+    }
+
+    /// Records a nonce sent to this source. One the server reuses is refreshed, so many
+    /// challenges with the same nonce take one slot.
+    pub fn issued(&mut self, id: u64, now: u32) {
+        if !self.touch(id, now) {
+            self.seen
+                .retain(|(_, at)| now.saturating_sub(*at) < NONCE_TTL_SECS);
+            if self.seen.len() >= NONCES_PER_PEER {
+                self.seen.remove(0);
+            }
+            self.seen.push((id, now));
+        }
+    }
+
+    /// Was any of these sent to this source? A match is refreshed: a run of guesses on one
+    /// nonce must not outlive the memory of it, since each rejection brings a new nonce.
+    pub fn echoed(&mut self, ids: &[u64], now: u32) -> bool {
+        ids.iter().any(|id| self.touch(*id, now))
+    }
+
+    fn touch(&mut self, id: u64, now: u32) -> bool {
+        let Some(i) = self
+            .seen
+            .iter()
+            .position(|(n, at)| *n == id && now.saturating_sub(*at) < NONCE_TTL_SECS)
+        else {
+            return false;
+        };
+        self.seen.remove(i);
+        self.seen.push((id, now));
+        true
+    }
+}
+
 /// Authenticated attempts for one source, regardless of outcome. The volume backstop.
 pub type AuthAttempts = SlidingCount<AUTH_ATTEMPTS_TO_BLOCK>;
 
@@ -560,6 +683,51 @@ fn matches_sig(ua: &str, sig: &str, kind: Match) -> bool {
     }
 }
 
+/// Finds `word` in `text` as a whole word and returns the offset just past it.
+///
+/// A word ends where a letter or digit meets anything else. An edge of `word` that is not
+/// itself a letter or digit (`@evil.example`, from a file) needs no boundary, and a
+/// percent-escape is one: the `0` in `%20union` is a space, not part of the word.
+fn find_word(text: &str, word: &str) -> Option<usize> {
+    let (t, w) = (text.as_bytes(), word.as_bytes());
+    let (first, last) = (*w.first()?, *w.last()?);
+    let ends_in_escape =
+        |at: usize| at >= 3 && t[at - 3] == b'%' && t[at - 2..at].iter().all(u8::is_ascii_hexdigit);
+    text.match_indices(word)
+        .map(|(at, _)| (at, at + w.len()))
+        .find(|&(at, end)| {
+            let left = !first.is_ascii_alphanumeric()
+                || at == 0
+                || !t[at - 1].is_ascii_alphanumeric()
+                || ends_in_escape(at);
+            let right = !last.is_ascii_alphanumeric()
+                || t.get(end).is_none_or(|b| !b.is_ascii_alphanumeric());
+            left && right
+        })
+        .map(|(_, end)| end)
+}
+
+/// Is this a known user-part parameter, `name` or `name=value`, with a value RFC 3966
+/// allows? Text that is not one, such as a space or a second `=`, is an attack hiding
+/// behind a legitimate name.
+fn is_user_param(p: &str) -> bool {
+    let (name, value) = p.split_once('=').unwrap_or((p, ""));
+    USER_PARAMS.contains(&name)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.!~*()%[]/:&+$".contains(&b))
+}
+
+/// Does the (lower-case) user part contain `--` other than as the `xn--` that starts an
+/// internationalised domain label?
+fn has_sql_comment(user: &str) -> bool {
+    user.match_indices("--").any(|(at, _)| {
+        !user[..at]
+            .strip_suffix("xn")
+            .is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_alphanumeric()))
+    })
+}
+
 /// The `user@host` of a SIP URI, with the display name and the header parameters removed.
 ///
 /// Everything this rule inspects passes through here. The display name is free text an
@@ -572,11 +740,21 @@ fn uri_addr(value: &str) -> Option<&str> {
     // A **quoted** display name is the hazard the first attempt missed: it is free text the
     // caller chose and may contain a literal `sip:` or an apostrophe, so it is skipped
     // before anything else. The bracketed URI is then preferred over a bare one.
+    // An escaped quote (`\"`) does not end the name: stopping there would hand the rest of
+    // the caller's own text to the scan as if it were the URI.
     let after_name = match value.trim_start().strip_prefix('"') {
-        Some(rest) => match rest.find('"') {
-            Some(q) => &rest[q + 1..],
-            None => rest,
-        },
+        Some(rest) => {
+            let mut escaped = false;
+            let end = rest.bytes().position(|b| {
+                let closes = b == b'"' && !escaped;
+                escaped = b == b'\\' && !escaped;
+                closes
+            });
+            match end {
+                Some(q) => &rest[q + 1..],
+                None => rest,
+            }
+        }
         None => value,
     };
     let inner = match (after_name.find('<'), after_name.find('>')) {
@@ -835,6 +1013,99 @@ mod tests {
             g.scanner_id(&[Some("<sip:a@mynewscanner.example>")]),
             Some("<file>")
         );
+    }
+
+    #[test]
+    fn a_caller_name_or_tag_is_not_a_scanner_identity() {
+        // The caller picks the display name, the tag is random, and the source that would
+        // be blocked is the carrier's trunk.
+        let mut f = NoiseFilter::new();
+        for field in [
+            "\"AMIT TIWARI\" <sip:+15551230000@carrier.example>;tag=1",
+            "\"Rapid7 Helpdesk\" <sip:+15551230000@carrier.example>;tag=1",
+            "Shodan <sip:1001@carrier.example>",
+            "\"x\\\" <sip:probe@censys.io>\" <sip:1001@carrier.example>;tag=1",
+            "<sip:1001@carrier.example>;tag=shodan",
+            "sip:1001@carrier.example;tag=iwar",
+            "<sip:1001;isub=iwar@carrier.example;x=shodan?Subject=leakix>",
+            "<sip:tiwari@carrier.example>",
+            "<sip:1001@notshodan.example>",
+        ] {
+            assert_eq!(f.scanner_id(&[Some(field)]), None, "{field}");
+        }
+        for (field, id) in [
+            ("<sip:IWAR@h.example>", "iwar"),
+            ("<sip:friendly-scanner@1.1.1.1>;tag=x", "friendly-scanner"),
+            ("sip:scan-01.shodan.io:5060", "shodan.io"),
+            ("<sip:sipsak;npdi@h.example>", "sipsak"),
+        ] {
+            assert_eq!(f.scanner_id(&[Some(field)]), Some(id), "{field}");
+        }
+        f.add_scanner("@evil.example");
+        assert!(f.scanner_id(&[Some("sip:1@evil.example")]).is_some());
+        assert!(f.scanner_id(&[Some("sip:1@evil.examples")]).is_none());
+    }
+
+    #[test]
+    fn telephone_parameters_and_ordinary_hosts_are_not_injection() {
+        let mut f = NoiseFilter::new();
+        for uri in [
+            "sip:+12025551212;npdi;rn=+12025550100@pbx.example.com;user=phone",
+            "sip:1234;phone-context=+1@pbx.example.com;user=phone",
+            "sip:1234;phone-context=xn--mnchen-3ya.example@pbx.example.com",
+            "sip:1234;ext=55;isub=12%2034@pbx.example.com",
+            "sip:+1202;CIC=+1-6789;tgrp=TG-1;trunk-context=example.com@gw.example",
+            "tel:+12025551212;npdi;rn=+12025550100",
+            "sip:100@xn--mnchen-3ya.example",
+            "sip:xn--mnchen-3ya.example",
+            "sip:100@pbx.creditunion.example",
+            "sip:union-select.example",
+            "sip:100@select.union.example:5060",
+            "sip:credit-union@pbx.example.com",
+            "sip:select@pbx.example.com",
+            "sip:reunion.selected@pbx.example.com",
+            "sip:team(selective)@pbx.example.com",
+            "sip:team%28selection%29@pbx.example.com",
+        ] {
+            assert_eq!(f.injection_in_uri(&[Some(uri)]), None, "{uri}");
+        }
+        for uri in [
+            "sip:a;drop@h",
+            "sip:a;npdi;drop@h",
+            "sip:a;ext=1 or 1=1@h",
+            "sip:a;ext=1'@h",
+            "sip:a;npdix@h",
+            "sip:a;@h",
+            "sip:1%20union%20all%20select%201@h",
+            "sip:1+UNION/**/SELECT+1@h",
+            "sip:1 or (select 1)@h",
+            "sip:1+or+%28SELECT%201%29@h",
+            "sip:adminxn--@h",
+            "sip:1001@h'x",
+        ] {
+            assert!(f.injection_in_uri(&[Some(uri)]).is_some(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn issued_nonces_are_bounded_and_refreshed_by_reuse() {
+        let mut n = IssuedNonces::default();
+        assert!(!n.echoed(&[1], 0), "nothing issued yet");
+        n.issued(1, 0);
+        // A run of guesses on one nonce, each answered with a new one: still remembered.
+        for i in 0..1000 {
+            n.issued(1000 + u64::from(i), i);
+            assert!(n.echoed(&[7, 1], i), "guess {i}");
+        }
+        assert_eq!(n.seen.len(), NONCES_PER_PEER);
+        // One nonce reused for every challenge takes one slot.
+        let mut n = IssuedNonces::default();
+        for i in 0..1000 {
+            n.issued(1, i);
+        }
+        assert_eq!(n.seen.len(), 1);
+        assert!(n.echoed(&[1], 999 + NONCE_TTL_SECS - 1));
+        assert!(!n.echoed(&[1], 999 + 3 * NONCE_TTL_SECS), "aged out");
     }
 
     #[test]

@@ -2474,15 +2474,18 @@ mod tests {
         ])
         .expect("parses");
         assert_eq!(
-            tfps::ctl::manual_dir(&a.ctx()),
+            tfps::ctl::manual_dir(&a.ctx()).expect("valid"),
             std::path::Path::new("/srv/tfps/manual")
         );
         std::fs::write(&cfg, "{}").expect("write");
         assert_eq!(
-            tfps::ctl::manual_dir(&a.ctx()),
+            tfps::ctl::manual_dir(&a.ctx()).expect("valid"),
             std::path::Path::new("/var/lib/tfps"),
             "default: beside the database"
         );
+        std::fs::write(&cfg, "{\"manual_log_dir\": ").expect("write");
+        let err = tfps::ctl::manual_dir(&a.ctx()).expect_err("a broken file is not the default");
+        assert!(err.contains("config.json"), "{err}");
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 

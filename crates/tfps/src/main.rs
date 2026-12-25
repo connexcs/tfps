@@ -11,7 +11,7 @@
 //! Needs `CAP_NET_RAW` (capture), plus `CAP_BPF` and `CAP_NET_ADMIN` (XDP).
 
 use tfps::capture::{self, Direction, Merge};
-use tfps::{apiban, config, hep_forward, say, store, xdp};
+use tfps::{apiban, block_audit, config, hep_forward, say, store, xdp};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -398,9 +398,12 @@ fn main() -> ExitCode {
         }
         config::Loaded::Absent => {}
         config::Loaded::Broken(e) => {
-            // Broken configuration ignored silently would make the operator believe they
-            // declared something that does not apply.
-            eprintln!("ALARM: invalid configuration, falling back to defaults — {e}");
+            // The defaults have no `ignoreip` and no `no_enforce_one_way`: starting with
+            // them would block addresses the operator exempted, behind a unit that shows
+            // as active. Before the database and XDP, so nothing has been touched.
+            eprintln!("error: invalid configuration, not starting: {e}");
+            eprintln!("       fix the file, or remove it to run with the defaults.");
+            return ExitCode::from(2);
         }
     }
     let args = args;
@@ -955,6 +958,8 @@ fn main() -> ExitCode {
     let mut lost_warned_at = 0u64;
     let mut unannounced_warned_at = 0u64;
     let mut unsynced_warned_at = 0u64;
+    let mut suppressed_warned_at = 0u64;
+    let mut capacity_alarmed = false;
     let mut malformed_warned = false;
 
     loop {
@@ -1206,6 +1211,7 @@ fn main() -> ExitCode {
                         line.push_str(&format!(" {k}={v}"));
                     }
                 }
+                line.push_str(&format!(" block_log_suppressed={}", s.log_suppressed()));
                 for (k, v) in [
                     ("stats", line),
                     ("stats_ts", t.0.to_string()),
@@ -1219,9 +1225,11 @@ fn main() -> ExitCode {
                         eprintln!("WARNING: could not write {k} at checkpoint: {e}");
                     }
                 }
-                // A 90-day audit window for the block log, and the APIBAN retention prune;
-                // both apply whether or not behavioural detection is on.
+                // A 90-day audit window for the block log, bounded in rows too, and the
+                // APIBAN retention prune; all apply whether or not behavioural detection
+                // is on.
                 s.prune_log(t.0.saturating_sub(90 * 24 * 3600));
+                s.prune_log_rows(store::MAX_BLOCK_LOG_ROWS);
                 // The manual-action record beside the database keeps the same window
                 // as the block log it complements.
                 let manual_dir =
@@ -1350,6 +1358,28 @@ fn main() -> ExitCode {
                         e.blocked_by_us
                     );
                 }
+                // Whoever's map it is, a full one loses our blocks.
+                if let Some(capacity) = e.capacity() {
+                    // Counted in detail only when there could be enough of them.
+                    let live = match e.blocked_count() {
+                        n if n >= block_audit::alarm_at(capacity) => e.live_blocks(),
+                        n => n,
+                    };
+                    if let Some(alarm) =
+                        block_audit::capacity_alarm(live, capacity, &mut capacity_alarmed)
+                    {
+                        eprintln!("{alarm}");
+                    }
+                }
+            }
+            let suppressed = db.as_ref().map_or(0, |s| s.log_suppressed());
+            if suppressed > suppressed_warned_at {
+                eprintln!(
+                    "WARNING: {suppressed} blocks were placed but not written to block_log: \
+                     more new sources than its rate limit allows. Their BLOCKED lines are \
+                     above."
+                );
+                suppressed_warned_at = suppressed;
             }
             if let Some((f, addr)) = forwarder.as_ref() {
                 // Drops and failures are the collector's health as seen from here; a
@@ -1475,6 +1505,10 @@ trait Blocker {
     fn block(&mut self, ip: Ipv4Addr, ttl_secs: u64) -> Result<(), String>;
     /// Remembers why `ip` was blocked, so the DROPPED lines that follow can say.
     fn note_block(&mut self, _ip: Ipv4Addr, _kind: &str, _detail: &str) {}
+    /// Is a block this process placed on `ip` for `kind` still in force?
+    fn already_blocked(&mut self, _ip: Ipv4Addr, _kind: &str) -> bool {
+        false
+    }
 }
 
 impl Blocker for xdp::Enforcer {
@@ -1483,7 +1517,15 @@ impl Blocker for xdp::Enforcer {
     }
 
     fn note_block(&mut self, ip: Ipv4Addr, kind: &str, detail: &str) {
+        self.recorded.note(ip, kind);
         xdp::Enforcer::note_block(self, ip, kind, detail)
+    }
+
+    fn already_blocked(&mut self, ip: Ipv4Addr, kind: &str) -> bool {
+        let mut recorded = std::mem::take(&mut self.recorded);
+        let covered = recorded.covers(ip, kind, || self.is_blocked(ip));
+        self.recorded = recorded;
+        covered
     }
 }
 
@@ -1498,6 +1540,8 @@ enum Outcome {
     WouldBlock,
     /// Written to the block map.
     Blocked,
+    /// Condemned for a reason it is already blocked for: nothing to do or to record.
+    AlreadyBlocked,
     /// The block map refused the write.
     BlockFailed,
 }
@@ -1538,7 +1582,8 @@ fn settle(
     // One-way evidence is a request with no response from the expected
     // responder. A UDP source can be spoofed, so with
     // --no-enforce-one-way it is reported but never written to the block
-    // map. Auth-failure is response-based and still enforces.
+    // map. Auth-failure needs a nonce the server sent to this address, which a
+    // spoofer never receives, so it still enforces.
     let one_way = spoofable && reason.is_some_and(|(kind, _)| is_one_way(kind));
     // A total match, not a chain: the defect this replaces was a
     // missing arm, and a chain can silently lack one where an
@@ -1579,6 +1624,14 @@ fn settle(
             Outcome::WouldBlock
         }
         Disposition::Block { kind, detail } => {
+            // One row, one line and one map write per block, not per packet.
+            let mut blocker = blocker;
+            if blocker
+                .as_mut()
+                .is_some_and(|b| b.already_blocked(subject, kind))
+            {
+                return Outcome::AlreadyBlocked;
+            }
             // The `None` arm is unreachable by construction: `disposition`
             // returns `Block` only when an enforcer exists, which its own
             // tests pin exhaustively. It alarms rather than being silent,
@@ -1595,7 +1648,8 @@ fn settle(
                         );
                         // Durable audit: the operator must be able to
                         // reconstruct the decision later, without relying
-                        // on the journal.
+                        // on the journal. A refused row (rate limit) is counted and
+                        // reported with the statistics.
                         if let Some(s) = db {
                             if let Err(e) = s.log_block(t.0, subject, kind, detail) {
                                 eprintln!("ALARM: blocked {subject} but could not record it: {e}");
@@ -1718,6 +1772,7 @@ fn counter_line(s: &tfps_core::engine::Stats, hep: Option<hep_forward::Counters>
         ("injection", s.injections),
         ("auth_att", s.auth_attempts),
         ("auth_fail", s.auth_failures),
+        ("auth_unknown_nonce", s.auth_unknown_nonce),
         ("auth_ok", s.auth_ok),
         ("auth_chal", s.digest_challenges),
         ("intl_ok", s.intl_completed),
@@ -1765,7 +1820,7 @@ fn print_stats(e: &Engine, ports: &BTreeMap<u16, u64>, t: Timestamp, mode: Mode)
         }
     };
     say!(
-        "--- mode={mode_label} packets={} sip={} responses={} keepalive={} not_sip={} noise={} ({}%) injection={} scanners={} reg_scan={} auth_att={} auth_fail={} auth_ok={} auth_chal={} auth_volume={} intl_ok={} intl_fail={} intl_unroutable={} intl_unanswered={} invites={} intl={} \
+        "--- mode={mode_label} packets={} sip={} responses={} keepalive={} not_sip={} noise={} ({}%) injection={} scanners={} reg_scan={} auth_att={} auth_fail={} auth_unknown_nonce={} auth_ok={} auth_chal={} auth_volume={} intl_ok={} intl_fail={} intl_unroutable={} intl_unanswered={} invites={} intl={} \
          unknown_country={} first_time={} blocks={} would_block={} sources={} ports={:?}",
         s.packets,
         s.sip_parsed,
@@ -1782,6 +1837,7 @@ fn print_stats(e: &Engine, ports: &BTreeMap<u16, u64>, t: Timestamp, mode: Mode)
         s.reg_scans,
         s.auth_attempts,
         s.auth_failures,
+        s.auth_unknown_nonce,
         s.auth_ok,
         s.digest_challenges,
         s.auth_abuse,
@@ -1968,7 +2024,17 @@ mod tests {
         })
     }
 
+    /// Login round `n`: the first carries no credential, each later one answers the nonce
+    /// of the round before.
     fn wss_register(n: u32) -> Vec<u8> {
+        let auth = match n {
+            0 => String::new(),
+            n => format!(
+                "Authorization: Digest username=\"1001\", realm=\"pbx\", nonce=\"abc{}\", \
+                 response=\"deadbeef\"\r\n",
+                n - 1
+            ),
+        };
         format!(
             "REGISTER sip:pbx.example.com SIP/2.0\r\n\
              Via: SIP/2.0/WSS df7jal23ls0d.invalid;branch=z9hG4bK{n};rport\r\n\
@@ -1976,7 +2042,7 @@ mod tests {
              To: <sip:1001@pbx.example.com>\r\n\
              Call-ID: wss-reg\r\n\
              CSeq: {n} REGISTER\r\n\
-             Authorization: Digest username=\"1001\", realm=\"pbx\", response=\"deadbeef\"\r\n\
+             {auth}\
              Contact: <sip:a8k2@df7jal23ls0d.invalid;transport=ws>\r\n\
              Content-Length: 0\r\n\r\n"
         )
@@ -1997,7 +2063,7 @@ mod tests {
         .into_bytes()
     }
 
-    /// Five rejected credentials, each delivered only as HEP over TCP (a WSS
+    /// A challenge and five rejected credentials, each delivered only as HEP over TCP (a WSS
     /// client): what the daemon's loop does with each one.
     fn failed_logins_over_hep(
         p: Policy,
@@ -2009,7 +2075,7 @@ mod tests {
         let counters = Counters::default();
         let lo: SocketAddr = "127.0.0.1:9999".parse().unwrap();
         let mut out = Vec::new();
-        for n in 0..5 {
+        for n in 0..=5 {
             for bytes in [
                 hep(
                     (CLIENT, 51_234),
@@ -2128,6 +2194,67 @@ mod tests {
             None,
         );
         assert_eq!(got, Outcome::WouldBlock);
+    }
+
+    /// A block map that remembers, with the memory the real enforcer has.
+    #[derive(Default)]
+    struct MapDouble {
+        live: std::collections::HashSet<Ipv4Addr>,
+        writes: usize,
+        recorded: block_audit::Recorded,
+    }
+
+    impl Blocker for MapDouble {
+        fn block(&mut self, ip: Ipv4Addr, _: u64) -> Result<(), String> {
+            self.live.insert(ip);
+            self.writes += 1;
+            Ok(())
+        }
+        fn note_block(&mut self, ip: Ipv4Addr, kind: &str, _: &str) {
+            self.recorded.note(ip, kind);
+        }
+        fn already_blocked(&mut self, ip: Ipv4Addr, kind: &str) -> bool {
+            self.recorded.covers(ip, kind, || self.live.contains(&ip))
+        }
+    }
+
+    #[test]
+    fn a_source_is_recorded_once_per_block_however_many_packets_it_sends() {
+        let path = std::env::temp_dir().join(format!("tfps-settle-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = store::Store::open(&path).expect("store");
+        let mut map = MapDouble::default();
+        let mut ignoreip = tfps_core::ignore::IgnoreList::new();
+        let scanner = Decision::Scanner { id: "shodan" };
+        let failed = Decision::AuthFailure { failures: 5 };
+        let mut go = |dec: &Decision, map: &mut MapDouble| {
+            settle(
+                dec,
+                CLIENT,
+                true,
+                Timestamp(1_795_000_000),
+                policy(false),
+                &mut ignoreip,
+                Some(map),
+                Some(&db),
+            )
+        };
+        assert_eq!(go(&scanner, &mut map), Outcome::Blocked);
+        for _ in 0..1000 {
+            assert_eq!(go(&scanner, &mut map), Outcome::AlreadyBlocked);
+        }
+        // Another reason is news, once.
+        assert_eq!(go(&failed, &mut map), Outcome::Blocked);
+        assert_eq!(go(&failed, &mut map), Outcome::AlreadyBlocked);
+        assert_eq!(go(&scanner, &mut map), Outcome::AlreadyBlocked);
+        assert_eq!(map.writes, 2);
+        assert_eq!(db.blocks(10_000, None).unwrap().len(), 2);
+        // Unbanned by hand (or expired, or evicted): the next offence is a new block.
+        map.live.clear();
+        assert_eq!(go(&scanner, &mut map), Outcome::Blocked);
+        assert_eq!(map.writes, 3);
+        assert_eq!(db.blocks(10_000, None).unwrap().len(), 3);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn args(v: &[&str]) -> Result<Args, String> {

@@ -59,8 +59,13 @@ pub enum Gate<E> {
 ///
 /// A UDP source can be spoofed, so these verdicts are the ones a spoofer can trigger
 /// against somebody else's address. The operator can keep them report-only with
-/// `--no-enforce-one-way`. `auth-failed` is deliberately absent: it needs a response from
-/// the expected responder, so it is bidirectional evidence.
+/// `--no-enforce-one-way`. `auth-failed` is deliberately absent, and not because it needs
+/// the softswitch's `401`: that proves only that the server answered, which it does for a
+/// spoofed request too. It is absent because the engine counts a rejected credential only
+/// when it echoes a nonce the server was seen sending **to that same address**, in answer to
+/// a request from it, which a spoofer elsewhere never receives. That holds as far as the
+/// server's nonces do (one that gives several clients the same nonce lets one of them echo
+/// another's), and while nobody can show the sensor packets under the server's address.
 pub fn is_one_way(kind: &str) -> bool {
     matches!(
         kind,
@@ -125,7 +130,7 @@ mod tests {
         }
         assert!(
             !is_one_way("auth-failed"),
-            "a 401 needs the expected responder"
+            "the source echoed a nonce it was sent"
         );
         assert!(!is_one_way("apiban"), "the feed is not request evidence");
         assert!(!is_one_way("unknown"));

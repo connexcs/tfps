@@ -252,7 +252,8 @@ fail2ban ever told anyone that.
 ### 5.2 URI injection (`injection_in_uri`, perimeter.rs:181)
 
 11 built-in patterns — `'`, `%27`, `--`, `\`, `%24`, `%60`, `==`, `?=?`, `union`,
-`select`, `;` — matched case-insensitively against **the Request-URI only**.
+`select`, `;` — matched case-insensitively against the `user@host` of **the Request-URI
+only**.
 
 The narrow scope is deliberate. Applied to the whole message these patterns would match
 constantly: `Via` carries `;branch=`, `User-Agent` strings contain hyphens, SDP contains
@@ -261,7 +262,13 @@ real traffic.
 
 `;` gets a special case: it is a legal SIP URI parameter separator (`;tag=`,
 `;transport=tcp`), so it counts **only inside the user part** — before the `@`. A
-Request-URI of `sip:a;drop@pbx.com` fires; `sip:200@pbx.com;transport=tcp` does not.
+Request-URI of `sip:a;drop@pbx.com` fires; `sip:200@pbx.com;transport=tcp` does not. Nor
+does a known `tel:` parameter in the user part (`;npdi`, `;rn=`, `;phone-context=`, `;ext=`,
+`;tgrp=` and the others in `USER_PARAMS`), which is where RFC 3261 §19.1.6 puts them.
+
+`--`, `union` and `select` also count only in the user part, because hosts contain them
+(`xn--mnchen-3ya.example`, `creditunion.example`). The two words must be whole and in that
+order, or appear as `(select`: alone they are names (`credit-union@`).
 
 This is a *higher*-confidence signal than the user-agent list: a scanner can trivially
 forge a normal UA, but a real dialled destination does not carry a single quote or `--`.
@@ -281,6 +288,14 @@ REGISTER (no Authorization)  →  401 + nonce     the normal handshake. Ignored.
 REGISTER (Authorization)     →  200 OK          accepted. The count is cleared.
 REGISTER (Authorization)     →  401 again       a rejected password. THIS is the signal.
 ```
+
+The `401` proves that the server answered, not who asked: over UDP the request can come from a
+spoofed address. So the rejection counts only if the credential echoes a **nonce** this sensor
+saw the server send to that same address, in a challenge that answers a request seen going the
+other way (same transaction, same two addresses, within 32 seconds); a challenge that answers
+nothing is ignored, since anyone could forge one. Each source's last 64 nonces are kept, as hashes,
+for an hour after they were last issued or used. Only `Digest` nonces count. A rejection without one is counted in
+`auth_unknown_nonce` and condemns nobody; `reg-scan` and `auth-volume` still apply to it.
 
 The first request never carries a credential; the second one does. So a `401` is only
 evidence of anything once you know which of the two it answered — which means the response
@@ -603,6 +618,7 @@ Every counter exists to answer a question an operator would otherwise have to gu
 | `injection` | attacks with no innocent explanation |
 | `auth_att` | requests that carried a credential |
 | `auth_fail` | credentials **rejected** — the brute-force signal |
+| `auth_unknown_nonce` | rejected credentials that prove nothing about their source address, and so never block |
 | `auth_ok` | credentials accepted; a run of failures is cleared by one of these |
 | `auth_chal` | digest challenges seen. **Zero with a non-zero `auth_att`** means the softswitch is not answering, so only the backstop can fire — and that is warned about |
 | `auth_volume` | sources condemned by the volume backstop |
