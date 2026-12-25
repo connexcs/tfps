@@ -23,7 +23,9 @@ use crate::say;
 /// appeared since the previous one.
 const POLL_SECS: u64 = 300;
 
-/// Ceiling of addresses per response, so an anomalous feed cannot fill the map at once.
+/// Ceiling of new addresses taken from one response, so an anomalous feed cannot fill the
+/// map at once. A longer page is taken in several fetches, and the cursor moves only when
+/// all of it is in.
 const MAX_PER_FETCH: usize = 5_000;
 
 /// How long a feed address stays applied. APIBAN is a rolling list of hotspots, not a
@@ -89,6 +91,9 @@ pub fn is_reserved(ip: Ipv4Addr) -> bool {
         || a == 0 // "this network", 0.0.0.0 included
         || (a == 100 && b & 0xc0 == 64) // 100.64.0.0/10, CGNAT
         || (a, b, c) == (192, 0, 0) // IETF protocol assignments
+        || (a, b, c) == (192, 31, 196) // AS112-v4
+        || (a, b, c) == (192, 52, 193) // AMT relay anycast
+        || (a, b, c) == (192, 175, 48) // AS112 direct delegation
         || (a, b, c) == (192, 88, 99) // the retired 6to4 relay anycast
         || (a == 198 && b & 0xfe == 18) // 198.18.0.0/15, benchmarking
         || a >= 224 // multicast, class E and broadcast
@@ -152,7 +157,7 @@ impl Feed {
     /// the next fetch.
     fn step(&mut self, reply: Result<Batch, String>, now: u32) -> (Vec<Batch>, Duration) {
         let poll = Duration::from_secs(POLL_SECS);
-        let page = match reply {
+        let mut page = match reply {
             Ok(page) => page,
             Err(e) => {
                 // A network failure is not fatal and must not be silent.
@@ -178,8 +183,21 @@ impl Feed {
 
         self.held
             .retain(|_, ts| now.saturating_sub(*ts) < RETENTION_SECS);
-        let new = ips.iter().filter(|ip| !self.held.contains_key(ip)).count();
-        if self.held.len() + new > MAX_HELD {
+        let mut new: Vec<Ipv4Addr> = ips
+            .iter()
+            .copied()
+            .filter(|ip| !self.held.contains_key(ip))
+            .collect();
+        let partial = new.len() > MAX_PER_FETCH;
+        if partial {
+            // Only the first of the new ones, and no cursor: the same page is fetched
+            // again, where these are no longer new and the next ones take their place.
+            new.truncate(MAX_PER_FETCH);
+            ips.clone_from(&new);
+            page.next_id = None;
+            refused = 0; // reported once, when the page is complete
+        }
+        if self.held.len() + new.len() > MAX_HELD {
             if !self.full {
                 self.full = true;
                 eprintln!(
@@ -222,9 +240,10 @@ impl Feed {
         }
 
         // The feed pages by ID, so a page with addresses may have another behind it. One
-        // that leaves the cursor where it was would only come back the same.
+        // that leaves the cursor where it was would only come back the same, unless there
+        // is more of it to take.
         self.pages += 1;
-        if quiet || !moved || self.pages >= MAX_PAGES {
+        if quiet || !(moved || partial) || self.pages >= MAX_PAGES {
             self.pages = 0;
             return (out, poll);
         }
@@ -248,6 +267,36 @@ pub struct Applied {
     pub known: Vec<Ipv4Addr>,
     /// Reached the kernel and was rejected, with the reason.
     pub failed: Vec<(Ipv4Addr, String)>,
+}
+
+/// Persists one batch: its addresses and, with the last of a page, the resume point.
+///
+/// `store` must write both or neither. Losing the resume point alone would start the feed
+/// over, and saving it alone would skip addresses the feed never sends again. What `store`
+/// could not write stays in `unsaved` and goes with the next batch, so a resume point never
+/// gets ahead of an address that is not on disk.
+///
+/// This comes before [`apply`], and the resume point does not wait for its result: an
+/// address the kernel refused, or that a crash left unapplied, is on disk, and the
+/// boot-time restore tries it again. Fetching its page again would add nothing.
+pub fn save(
+    unsaved: &mut HashSet<Ipv4Addr>,
+    batch: &Batch,
+    store: impl FnOnce(&[Ipv4Addr], Option<&str>) -> Result<(), String>,
+) -> Result<(), String> {
+    let next_id = batch.next_id.as_deref();
+    if unsaved.is_empty() {
+        let saved = store(&batch.ips, next_id);
+        if saved.is_err() {
+            unsaved.extend(&batch.ips);
+        }
+        return saved;
+    }
+    unsaved.extend(&batch.ips);
+    let all: Vec<Ipv4Addr> = unsaved.iter().copied().collect();
+    store(&all, next_id)?;
+    unsaved.clear();
+    Ok(())
 }
 
 /// Applies one feed batch, refusing locally first and writing what is left.
@@ -860,6 +909,9 @@ mod dns {
 /// Hand-written rather than deserialised because the format is shallow and stable, and
 /// because tolerating unknown fields without failing matters more here than strictness: a
 /// change in the feed must not take the defence down.
+///
+/// Every address is kept, reserved ones included: cutting the list here would lose what is
+/// behind the cut. The HTTP client refuses a body over 10 MiB, which bounds it.
 fn parse(body: &str) -> Batch {
     let mut ips = Vec::new();
     let mut next_id = None;
@@ -878,9 +930,6 @@ fn parse(body: &str) -> Batch {
             if let Some(v) = between(tok, '"', '"') {
                 if let Ok(ip) = v.trim().parse::<Ipv4Addr>() {
                     ips.push(ip);
-                    if ips.len() >= MAX_PER_FETCH {
-                        break;
-                    }
                 }
             }
         }
@@ -1028,13 +1077,77 @@ mod tests {
         }
     }
 
+    // A page cut at the ceiling must not lose what is behind the cut: the cursor only moves
+    // forward, and nothing past it is ever sent again.
     #[test]
-    fn respects_the_per_batch_ceiling() {
-        let many: Vec<String> = (0..MAX_PER_FETCH + 100)
-            .map(|i| format!("\"10.{}.{}.1\"", i / 256, i % 256))
+    fn a_page_over_the_ceiling_is_taken_whole_over_several_fetches() {
+        let page = || endless(0, 2 * MAX_PER_FETCH + 100);
+        let mut feed = Feed::new(Some("77"));
+        let mut got = HashSet::new();
+        for _ in 0..2 {
+            let (out, wait) = feed.step(Ok(page()), 1_000);
+            assert_eq!(
+                out.iter().map(|b| b.ips.len()).sum::<usize>(),
+                MAX_PER_FETCH
+            );
+            assert!(out.iter().all(|b| b.next_id.is_none()));
+            assert_eq!(feed.id, "77", "there is more on this page");
+            assert_eq!(wait, Duration::from_secs(PAGE_PAUSE_SECS));
+            got.extend(out.into_iter().flat_map(|b| b.ips));
+        }
+        let (out, _) = feed.step(Ok(page()), 1_000);
+        assert_eq!(out.last().unwrap().next_id.as_deref(), Some("1000"));
+        assert_eq!(feed.id, "1000");
+        got.extend(out.into_iter().flat_map(|b| b.ips));
+        assert_eq!(got, page().ips.into_iter().collect());
+    }
+
+    #[test]
+    fn reserved_addresses_do_not_use_up_the_ceiling() {
+        let mut ips: Vec<String> = (0..MAX_PER_FETCH)
+            .map(|i| format!("\"10.0.{}.{}\"", i / 256, i % 256))
             .collect();
-        let body = format!("{{\"ID\":\"5\",\"ipaddress\":[{}]}}", many.join(","));
-        assert_eq!(parse(&body).ips.len(), MAX_PER_FETCH);
+        ips.push("\"45.134.144.1\"".into());
+        let body = format!("{{\"ID\":\"5\",\"ipaddress\":[{}]}}", ips.join(","));
+        let (out, _) = Feed::new(None).step(received(200, &body), 1_000);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].ips, [feed_ip(1)], "the public one behind them");
+        assert_eq!(out[0].refused, MAX_PER_FETCH);
+        assert_eq!(out[0].next_id.as_deref(), Some("5"));
+    }
+
+    // ---- persisting a batch ----
+
+    #[test]
+    fn the_resume_point_never_gets_ahead_of_an_unsaved_address() {
+        let batch = |last, id: Option<&str>| Batch {
+            ips: vec![feed_ip(last)],
+            next_id: id.map(str::to_string),
+            ..Batch::default()
+        };
+        let mut unsaved = HashSet::new();
+        // The first batch of a page is lost to the disk...
+        assert!(save(&mut unsaved, &batch(1, None), |_, _| Err("full".into())).is_err());
+        // ...and so is the last one, resume point and all.
+        let lost = save(&mut unsaved, &batch(2, Some("200")), |ips, id| {
+            assert_eq!((ips.len(), id), (2, Some("200")));
+            Err("full".into())
+        });
+        assert!(lost.is_err());
+        // The next resume point to be written takes all of them with it.
+        save(&mut unsaved, &batch(3, Some("300")), |ips, id| {
+            let mut ips = ips.to_vec();
+            ips.sort();
+            assert_eq!(ips, [feed_ip(1), feed_ip(2), feed_ip(3)]);
+            assert_eq!(id, Some("300"));
+            Ok(())
+        })
+        .unwrap();
+        save(&mut unsaved, &batch(4, None), |ips, id| {
+            assert_eq!((ips, id), (&[feed_ip(4)][..], None), "nothing is owed now");
+            Ok(())
+        })
+        .unwrap();
     }
 
     // ---- the feed's cursor ----
@@ -1106,7 +1219,13 @@ mod tests {
             "172.31.255.255",
             "192.0.0.1",
             "192.0.2.1",
+            "192.31.196.0",
+            "192.31.196.255",
+            "192.52.193.0",
+            "192.52.193.255",
             "192.88.99.1",
+            "192.175.48.0",
+            "192.175.48.255",
             "192.168.1.1",
             "198.18.0.1",
             "198.19.255.255",
@@ -1131,6 +1250,14 @@ mod tests {
             "172.15.0.1",
             "172.32.0.1",
             "192.0.1.1",
+            "192.31.195.255",
+            "192.31.197.0",
+            "192.52.192.255",
+            "192.52.194.0",
+            "192.88.98.255",
+            "192.88.100.0",
+            "192.175.47.255",
+            "192.175.49.0",
             "192.167.0.1",
             "198.17.0.1",
             "198.20.0.1",

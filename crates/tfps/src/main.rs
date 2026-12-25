@@ -956,6 +956,8 @@ fn main() -> ExitCode {
         }
         apiban::spawn(k.clone(), feed, enforcer.is_some())
     });
+    // Feed addresses the database could not take yet.
+    let mut apiban_unsaved = std::collections::HashSet::new();
 
     let mut nothing_seen_warned = false;
     let mut db = db;
@@ -1160,16 +1162,17 @@ fn main() -> ExitCode {
         // sync is spread between packets instead of holding them up.
         if let (Some(rx), Some(e)) = (apiban_rx.as_ref(), enforcer.as_mut()) {
             if let Ok(batch) = rx.try_recv() {
-                // Persist the resume point before the addresses: refetching a batch is
-                // harmless, whereas losing the id means starting the feed over.
-                if let (Some(id), Some(s)) = (&batch.next_id, db.as_ref()) {
-                    if let Err(err) = s.meta_set(APIBAN_ID_KEY, id) {
-                        eprintln!("WARNING: could not persist the APIBAN resume point: {err}");
-                    }
-                }
+                // On disk before the map, the resume point in the same transaction as the
+                // addresses it stands for (`apiban::save` says why).
                 if let Some(s) = db.as_mut() {
-                    if let Err(err) = s.apiban_add(&batch.ips, t.0) {
-                        eprintln!("WARNING: could not persist the APIBAN batch: {err}");
+                    let saved = apiban::save(&mut apiban_unsaved, &batch, |ips, id| {
+                        s.apiban_save(ips, t.0, id.map(|id| (APIBAN_ID_KEY, id)))
+                    });
+                    if let Err(err) = saved {
+                        eprintln!(
+                            "WARNING: could not persist the APIBAN batch, it is retried with \
+                             the next one: {err}"
+                        );
                     }
                 }
                 // No expiry: the APIBAN list is curated, and re-applying it hourly

@@ -323,6 +323,17 @@ impl Store {
 
     /// Records addresses from the feed, so they can be re-applied after a restart.
     pub fn apiban_add(&mut self, ips: &[Ipv4Addr], ts: u32) -> Result<(), String> {
+        self.apiban_save(ips, ts, None)
+    }
+
+    /// Records addresses from the feed and, in the same transaction, a `meta` entry as
+    /// (key, value): the feed's resume point. Both are written or neither is.
+    pub fn apiban_save(
+        &mut self,
+        ips: &[Ipv4Addr],
+        ts: u32,
+        cursor: Option<(&str, &str)>,
+    ) -> Result<(), String> {
         let tx = self
             .conn
             .transaction()
@@ -335,6 +346,13 @@ impl Store {
                 ins.execute(params![ip.to_string(), ts])
                     .map_err(|e| format!("writing apiban_ip: {e}"))?;
             }
+        }
+        if let Some((key, value)) = cursor {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .map_err(|e| format!("writing meta.{key}: {e}"))?;
         }
         tx.commit().map_err(|e| format!("commit: {e}"))
     }
@@ -1305,6 +1323,39 @@ mod tests {
             "pruning removed the old one"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feed_addresses_and_their_resume_point_are_written_together_or_not_at_all() {
+        let p = tmp().with_extension("apiban-save.db");
+        let _ = std::fs::remove_file(&p);
+        let mut s = Store::open(&p).unwrap();
+        let ip = Ipv4Addr::new(45, 134, 144, 130);
+        s.apiban_save(&[ip], 100, Some(("apiban_id", "200")))
+            .unwrap();
+        assert_eq!(s.apiban_since(0).unwrap(), [ip]);
+        assert_eq!(s.meta_get("apiban_id").as_deref(), Some("200"));
+
+        let refuse = |s: &Store, table: &str| {
+            s.conn
+                .execute_batch(&format!(
+                    "DROP TRIGGER IF EXISTS refuse;
+                     CREATE TRIGGER refuse BEFORE INSERT ON {table}
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+                ))
+                .unwrap();
+        };
+        let other = Ipv4Addr::new(185, 243, 5, 75);
+        for table in ["apiban_ip", "meta"] {
+            refuse(&s, table);
+            assert!(s
+                .apiban_save(&[other], 100, Some(("apiban_id", "300")))
+                .is_err());
+            assert_eq!(s.apiban_since(0).unwrap(), [ip], "{table}");
+            assert_eq!(s.meta_get("apiban_id").as_deref(), Some("200"), "{table}");
+        }
+        drop(s);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
