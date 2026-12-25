@@ -161,8 +161,9 @@ pub enum HepTransport {
 ///
 /// **Off unless `enabled` is true.** Anyone who can send to the listener can get
 /// an address blocked, so it listens on loopback by default, drops senders not
-/// in `allow_from`, and can require a shared secret (`auth_key`), which it must
-/// when either `listen` or a sender is not loopback: see [`HepConfig::problem`].
+/// in `allow_from`, and can require a shared secret (`auth_key`). The secret is
+/// required whenever `listen` or any `allow_from` entry is not a loopback address:
+/// without it the listener does not start. See [`HepConfig::problem`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HepConfig {
