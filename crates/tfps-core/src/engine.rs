@@ -20,7 +20,8 @@ use crate::country::{self, Country};
 use crate::dialplan::{DialPlan, InternationalDigits};
 use crate::novelty::Timestamp;
 use crate::perimeter::{
-    AuthAttempts, AuthFailures, NoiseFilter, RegProbes, AUTH_FAILURE_WINDOW_SECS, AUTH_WINDOW_SECS,
+    AuthAttempts, AuthFailures, IssuedNonces, NoiseFilter, RegProbes, AUTH_FAILURE_WINDOW_SECS,
+    AUTH_WINDOW_SECS,
 };
 use crate::sip::{self, Message, Method};
 
@@ -97,7 +98,8 @@ pub enum Decision {
     ///
     /// This is the on-the-wire equivalent of what `fail2ban` reads out of a log file, and
     /// it is evidence rather than inference: the request carried a credential and the
-    /// softswitch answered `401`/`407` anyway.
+    /// softswitch answered `401`/`407` anyway. Only credentials that echo a nonce this
+    /// source was sent are counted, so the source address is evidence too.
     AuthFailure { failures: u32 },
     /// Too many **authenticated** attempts in a short window, with no response ever seen.
     /// The volume backstop for softswitches that never answer — see
@@ -141,6 +143,9 @@ pub struct Stats {
     /// answered `401`/`407`. The number that matters, and it can only rise on a softswitch
     /// that actually answers.
     pub auth_failures: u64,
+    /// Of `auth_failures`, those whose credential echoed no nonce the source was seen being
+    /// sent. They may come from a spoofed address, so they never count towards a block.
+    pub auth_unknown_nonce: u64,
     /// Credentials **accepted** — a `2xx` to an authenticated request. Reported because a
     /// deployment where this stays at zero while `auth_att` climbs is one where the failure
     /// rule is structurally blind, and the operator has to know that.
@@ -243,6 +248,8 @@ struct PeerState {
     auth_attempts: AuthAttempts,
     /// Rejected credentials — the real brute-force signal.
     auth_failures: AuthFailures,
+    /// Nonces the softswitch sent to this source: what proves a rejection is its own.
+    nonces: IssuedNonces,
     /// Authenticated transactions still waiting for their response.
     pending: PendingAuth,
     /// International INVITEs still waiting for a final response, so the completion arm can
@@ -279,6 +286,24 @@ struct PendingEntry {
     aor: Option<u64>,
     /// For an international INVITE, what was new about the call.
     novel: Novelty,
+    /// Hashes of the nonces the credential echoed. Checked when the answer arrives, not
+    /// here: under load the capture can hand over a request before the outgoing challenge
+    /// that provoked it.
+    nonces: Vec<u64>,
+}
+
+/// How many nonces of one request are kept. A request carries one or two.
+const MAX_NONCES_PER_REQUEST: usize = 8;
+
+/// The nonces a request's credentials echo. A request padded with more than the ceiling
+/// keeps the first ones and the last, whichever of the two its server reads.
+fn echoed_nonces(payload: &[u8]) -> Vec<u64> {
+    let mut out = Vec::new();
+    sip::for_each_nonce(payload, &["Authorization", "Proxy-Authorization"], |n| {
+        out.truncate(MAX_NONCES_PER_REQUEST - 1);
+        out.push(IssuedNonces::hash(n));
+    });
+    out
 }
 
 #[derive(Debug, Default)]
@@ -294,6 +319,7 @@ impl PendingAuth {
         responder: Option<Ipv4Addr>,
         aor: Option<u64>,
         novel: Novelty,
+        nonces: Vec<u64>,
     ) {
         self.entries
             .retain(|e| now.saturating_sub(e.at) < PENDING_TTL_SECS);
@@ -303,6 +329,7 @@ impl PendingAuth {
             e.responder = responder;
             e.aor = aor;
             e.novel = novel;
+            e.nonces = nonces;
             return;
         }
         if self.entries.len() < MAX_PENDING_PER_PEER {
@@ -312,21 +339,21 @@ impl PendingAuth {
                 responder,
                 aor,
                 novel,
+                nonces,
             });
         }
     }
 
     /// Claims a transaction, if it was an authenticated one **and the response came from the
-    /// address the request was sent to**. Returning the recorded AOR lets a success clear
+    /// address the request was sent to**. The recorded AOR lets a success clear
     /// only that AOR's failures. Removing the entry on the first matching response keeps a
     /// retransmitted `401` from counting twice.
-    fn claim(&mut self, key: &str, src: Ipv4Addr) -> Option<(Option<u64>, Novelty)> {
+    fn claim(&mut self, key: &str, src: Ipv4Addr) -> Option<PendingEntry> {
         let i = self
             .entries
             .iter()
             .position(|e| e.key == key && e.responder.is_none_or(|expected| expected == src))?;
-        let entry = self.entries.remove(i);
-        Some((entry.aor, entry.novel))
+        Some(self.entries.remove(i))
     }
 }
 
@@ -610,7 +637,13 @@ impl Engine {
             Some(Message::Response(r)) => {
                 self.stats.responses += 1;
                 // The subject is the party being answered, not the one answering.
-                return (dst, self.observe_response(dst, src, &r, now));
+                let decision = self.observe_response(dst, src, &r, now);
+                // After judging it: the nonce in this answer cannot vouch for the request
+                // it answers.
+                if r.is_digest_challenge() {
+                    self.remember_challenge(dst, payload, now);
+                }
+                return (dst, decision);
             }
             Some(Message::Keepalive) => {
                 self.stats.keepalives += 1;
@@ -622,7 +655,29 @@ impl Engine {
             }
         };
         let responder = (!dst.is_unspecified()).then_some(dst);
-        (src, self.observe_request(src, responder, &req, now))
+        (
+            src,
+            self.observe_request(src, responder, &req, payload, now),
+        )
+    }
+
+    /// Remembers the nonces a challenge delivers to `peer`.
+    ///
+    /// It creates the peer when needed: the first request of a login may be an INVITE with
+    /// no credential, which leaves no state, and a nonce missed there could be used for a
+    /// whole run of guesses that would never count.
+    fn remember_challenge(&mut self, peer: Ipv4Addr, payload: &[u8], now: Timestamp) {
+        if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&peer) {
+            return;
+        }
+        let st = self.peers.entry(peer).or_insert_with(|| PeerState {
+            dial_plan: self.default_plan.clone(),
+            anomaly: SourceAnomaly::new(&self.params),
+            ..Default::default()
+        });
+        sip::for_each_nonce(payload, &["WWW-Authenticate", "Proxy-Authenticate"], |n| {
+            st.nonces.issued(IssuedNonces::hash(n), now.0)
+        });
     }
 
     /// Convenience for callers that only have one address — every request, and every test
@@ -682,8 +737,9 @@ impl Engine {
             return Decision::OutOfScope("SIP response");
         }
 
-        let aor = auth.and_then(|(aor, _)| aor);
-        let novel = intl.map(|(_, novel)| novel).unwrap_or_default();
+        let aor = auth.as_ref().and_then(|e| e.aor);
+        let echoed = auth.map(|e| e.nonces).unwrap_or_default();
+        let novel = intl.map(|e| e.novel).unwrap_or_default();
         if was_auth {
             let is_register = r
                 .cseq
@@ -714,11 +770,20 @@ impl Engine {
                 }
             } else if r.is_digest_challenge() {
                 self.stats.auth_failures += 1;
-                let (n, exceeded) =
-                    st.auth_failures
-                        .record(aor.unwrap_or(0), now.0, AUTH_FAILURE_WINDOW_SECS);
-                if exceeded {
-                    return Decision::AuthFailure { failures: n };
+                // The answer proves the server replied, not who asked: over UDP anyone can
+                // send a credential from somebody else's address. Echoing a nonce that was
+                // delivered to this address does prove it. `stale=true` needs no special
+                // case: it delivers a fresh nonce, and the success that follows clears the
+                // count.
+                if st.nonces.echoed(&echoed, now.0) {
+                    let (n, exceeded) =
+                        st.auth_failures
+                            .record(aor.unwrap_or(0), now.0, AUTH_FAILURE_WINDOW_SECS);
+                    if exceeded {
+                        return Decision::AuthFailure { failures: n };
+                    }
+                } else {
+                    self.stats.auth_unknown_nonce += 1;
                 }
             }
         }
@@ -779,6 +844,7 @@ impl Engine {
         peer: Ipv4Addr,
         responder: Option<Ipv4Addr>,
         req: &sip::Request<'_>,
+        payload: &[u8],
         now: Timestamp,
     ) -> Decision {
         // The perimeter comes before everything, and applies to **any** method: scanners
@@ -869,6 +935,7 @@ impl Engine {
                         responder,
                         is_register.then_some(aor_hash),
                         Novelty::default(),
+                        echoed_nonces(payload),
                     );
                 }
                 // The volume backstop, for deployments where no response is ever seen.
@@ -977,6 +1044,7 @@ impl Engine {
                     range: v.first_range,
                     number: v.first_number,
                 },
+                Vec::new(),
             );
         }
         // A first-time country registers as novelty for the report's thermometer.
@@ -1040,7 +1108,7 @@ mod tests {
     /// client retrying a password does.
     fn register(n: u32, with_credential: bool) -> Vec<u8> {
         let auth = if with_credential {
-            "Authorization: Digest username=\"1001\", realm=\"pbx\", response=\"deadbeef\"\r\n"
+            "Authorization: Digest username=\"1001\", realm=\"pbx\", nonce=\"srv\", response=\"deadbeef\"\r\n"
         } else {
             ""
         };
@@ -1058,7 +1126,7 @@ mod tests {
     /// A REGISTER for a specific AOR, used by the NAT/enumeration tests.
     fn register_ext(n: u32, ext: &str, credential: bool) -> Vec<u8> {
         let auth = if credential {
-            "Authorization: Digest username=\"1001\", realm=\"pbx\", response=\"deadbeef\"\r\n"
+            "Authorization: Digest username=\"1001\", realm=\"pbx\", nonce=\"srv\", response=\"deadbeef\"\r\n"
         } else {
             ""
         };
@@ -1076,13 +1144,18 @@ mod tests {
     /// The softswitch's answer to transaction `n`, reusing its `Via` branch verbatim as
     /// RFC 3261 §17.1.3 requires.
     fn response(n: u32, status: u16) -> Vec<u8> {
+        let challenge = match status {
+            401 => "WWW-Authenticate: Digest realm=\"pbx\", nonce=\"srv\"\r\n",
+            407 => "Proxy-Authenticate: Digest realm=\"pbx\", nonce=\"srv\"\r\n",
+            _ => "",
+        };
         format!(
             "SIP/2.0 {status} Whatever\r\n\
              Via: SIP/2.0/UDP 10.0.0.5;branch=z9hG4bK{n}\r\n\
              From: <sip:1001@pbx>;tag=t1\r\n\
              To: <sip:1001@pbx>;tag=s1\r\n\
              Call-ID: reg-call\r\n\
-             CSeq: {n} REGISTER\r\n\r\n"
+             CSeq: {n} REGISTER\r\n{challenge}\r\n"
         )
         .into_bytes()
     }
@@ -1102,6 +1175,12 @@ mod tests {
             "a challenge is evidence about who receives it"
         );
         dec
+    }
+
+    /// The first round of every login: no credential, answered with the challenge whose
+    /// nonce the credentialed requests that follow echo.
+    fn handshake(e: &mut Engine) {
+        exchange(e, 9_999, false, 401, 0);
     }
 
     fn engine() -> Engine {
@@ -1737,6 +1816,7 @@ mod tests {
     #[test]
     fn five_rejected_credentials_condemn_the_source() {
         let mut e = engine();
+        handshake(&mut e);
         for n in 0..4 {
             let d = exchange(&mut e, n, true, 401, n * 10);
             assert!(
@@ -1750,6 +1830,136 @@ mod tests {
             "the fifth rejected password must condemn: {d:?}"
         );
         assert_eq!(e.stats.auth_failures, 5);
+    }
+
+    /// A login round against a server that issues a new nonce each time: `echo` is the
+    /// nonce the client answers with, `issue` the one the rejection carries.
+    fn login(e: &mut Engine, n: u32, echo: Option<&str>, issue: &str, at: u32) -> Decision {
+        let auth = echo.map_or(String::new(), |x| {
+            format!("Authorization: Digest username=\"1001\", nonce=\"{x}\", response=\"bad\"\r\n")
+        });
+        let req = format!(
+            "REGISTER sip:pbx SIP/2.0\r\nVia: SIP/2.0/UDP h;branch=z9hG4bK{n}\r\n\
+             From: <sip:1001@pbx>;tag=a\r\nTo: <sip:1001@pbx>\r\nCall-ID: c\r\n\
+             CSeq: {n} REGISTER\r\n{auth}\r\n"
+        );
+        let rsp = format!(
+            "SIP/2.0 401 Unauthorized\r\nVia: SIP/2.0/UDP h;branch=z9hG4bK{n}\r\n\
+             Call-ID: c\r\nCSeq: {n} REGISTER\r\n\
+             WWW-Authenticate: Digest realm=\"pbx\", nonce=\"{issue}\", stale=true\r\n\r\n"
+        );
+        e.observe_packet(peer(), switch(), req.as_bytes(), t(at));
+        e.observe_packet(switch(), peer(), rsp.as_bytes(), t(at)).1
+    }
+
+    #[test]
+    fn a_spoofed_source_is_never_condemned_by_the_servers_401s() {
+        // The attacker sends credentials from the victim's address; the softswitch's real
+        // challenges go to the victim, so the attacker never learns a nonce to echo.
+        let mut e = engine();
+        // The victim is a real phone that has just been challenged itself.
+        login(&mut e, 0, None, "victims-own", 0);
+        for n in 1..=20 {
+            let echo = ["x", "guess", ""][n as usize % 3];
+            let d = login(&mut e, n, Some(echo), &format!("n{n}"), n);
+            assert!(matches!(d, Decision::OutOfScope(_)), "{d:?}");
+        }
+        assert_eq!(e.stats.auth_failures, 20);
+        assert_eq!(
+            e.stats.auth_unknown_nonce, 20,
+            "and the operator can see it"
+        );
+        // A nonce issued to somebody else proves nothing about this source.
+        let other = Ipv4Addr::new(198, 51, 100, 9);
+        e.observe_packet(switch(), other, &response(77, 401), t(30));
+        for n in 31..=40 {
+            let d = login(&mut e, n, Some("srv"), &format!("n{n}"), n);
+            assert!(matches!(d, Decision::OutOfScope(_)), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_brute_forcer_that_answers_its_challenges_is_condemned_at_the_threshold() {
+        // Each guess echoes the nonce of the previous rejection, as a real client does.
+        let mut e = engine();
+        login(&mut e, 0, None, "n0", 0);
+        for n in 1..=4 {
+            let d = login(&mut e, n, Some(&format!("n{}", n - 1)), &format!("n{n}"), n);
+            assert!(matches!(d, Decision::OutOfScope(_)), "{d:?}");
+        }
+        assert_eq!(
+            login(&mut e, 5, Some("n4"), "n5", 5),
+            Decision::AuthFailure { failures: 5 }
+        );
+        assert_eq!(e.stats.auth_unknown_nonce, 0);
+
+        // And one that keeps guessing on its first nonce while new ones are issued.
+        let mut e = engine();
+        login(&mut e, 0, None, "first", 0);
+        let d = (1..=5).map(|n| login(&mut e, n, Some("first"), &format!("n{n}"), n));
+        assert_eq!(d.last(), Some(Decision::AuthFailure { failures: 5 }));
+    }
+
+    #[test]
+    fn a_nonce_from_an_unauthenticated_invite_counts() {
+        // That request leaves no other state behind, and the nonce it obtains would
+        // otherwise be good for a whole run of guesses.
+        let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+        e.observe_packet(peer(), switch(), &invite_n(1, "1000"), t(0));
+        e.observe_packet(switch(), peer(), &response(1, 407), t(0));
+        for n in 2..=5 {
+            exchange(&mut e, n, true, 401, n);
+        }
+        assert_eq!(
+            exchange(&mut e, 6, true, 401, 6),
+            Decision::AuthFailure { failures: 5 }
+        );
+    }
+
+    #[test]
+    fn a_challenge_delivered_after_the_request_it_provoked_still_counts() {
+        // Under load the capture hands over queued incoming frames before the outgoing
+        // ones, so the credential can be read before the challenge it answers.
+        let mut e = engine();
+        e.observe_packet(peer(), switch(), &register(1, false), t(0));
+        e.observe_packet(peer(), switch(), &register(2, true), t(0));
+        e.observe_packet(switch(), peer(), &response(1, 401), t(0));
+        e.observe_packet(switch(), peer(), &response(2, 401), t(0));
+        assert_eq!(e.stats.auth_failures, 1);
+        assert_eq!(e.stats.auth_unknown_nonce, 0);
+    }
+
+    #[test]
+    fn legitimate_invites_from_a_trunk_are_not_condemned() {
+        for (uri, from) in [
+            (
+                "sip:+12025551212;npdi;rn=+12025550100@pbx.example.com;user=phone",
+                "<sip:+1555@c.example>",
+            ),
+            (
+                "sip:1234;phone-context=+1@pbx.example.com;user=phone",
+                "<sip:+1555@c.example>",
+            ),
+            ("sip:100@xn--mnchen-3ya.example", "<sip:+1555@c.example>"),
+            ("sip:100@pbx.creditunion.example", "<sip:+1555@c.example>"),
+            (
+                "sip:100@pbx.example.com",
+                "\"AMIT TIWARI\" <sip:+1555@c.example>",
+            ),
+            (
+                "sip:100@pbx.example.com",
+                "\"Rapid7 Helpdesk\" <sip:+1555@c.example>",
+            ),
+        ] {
+            let msg = format!(
+                "INVITE {uri} SIP/2.0\r\nVia: SIP/2.0/UDP h;branch=z9hG4bK1\r\n\
+                 From: {from};tag=1\r\nTo: <sip:100@pbx.example.com>\r\nCall-ID: c\r\n\
+                 CSeq: 1 INVITE\r\nUser-Agent: Carrier SBC\r\n\r\n"
+            );
+            let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+            let d = e.observe(peer(), msg.as_bytes(), t(0));
+            assert!(matches!(d, Decision::OutOfScope(_)), "{uri} {from}: {d:?}");
+        }
     }
 
     #[test]
@@ -1773,6 +1983,7 @@ mod tests {
         // Toll fraud is spent on INVITE, and a proxy challenges with 407. The rule is about
         // the credential being rejected, not about which box rejected it.
         let mut e = engine();
+        handshake(&mut e);
         for n in 0..4 {
             exchange(&mut e, n, true, 407, n);
         }
@@ -1787,6 +1998,7 @@ mod tests {
         // Someone fixing a mistyped password must not be blocked by their next slip. Only
         // an uninterrupted run is an attack.
         let mut e = engine();
+        handshake(&mut e);
         for n in 0..4 {
             exchange(&mut e, n, true, 401, n);
         }
@@ -1836,6 +2048,7 @@ mod tests {
         // Four failures for 1001, a success for 2002, then one more failure for 1001. The
         // valid account must not wipe the other account's run.
         let mut e = engine();
+        handshake(&mut e);
         for n in 0..4u32 {
             e.observe_packet(peer(), switch(), &register_ext(n, "1001", true), t(n));
             e.observe_packet(switch(), peer(), &response(n, 401), t(n));

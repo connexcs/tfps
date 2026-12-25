@@ -374,9 +374,12 @@ daemon's optional HEP listener; see "TLS and WebSocket via HEP".
 
 Precedence: **command line > file > built-in default**, so you can debug in production
 without editing a file. An **unknown field is an error**, not silence: an `apiban_kei`
-quietly ignored would make you believe you enabled APIBAN when you did not. Malformed JSON
-and an invalid peer IP become startup alarms too. (Renamed fields keep an alias, so a config
-from an earlier version still loads rather than silently reverting to defaults.)
+quietly ignored would make you believe you enabled APIBAN when you did not. **A file that
+exists but cannot be read or parsed stops the daemon**: it names the file and the error,
+exits with status 2 and does not attach XDP, because the defaults would drop your `ignoreip`.
+`tfps_ctl ban` and `tfps_ctl serve` refuse in the same way. An absent file is normal and means
+the defaults. An invalid peer IP is a startup warning. (Renamed fields keep an alias, so a
+config from an earlier version still loads.)
 
 ### `peers` — the dial plan per PBX
 
@@ -497,7 +500,7 @@ why).
 | `--learn-days N` | days observing before the behavioural layer acts (default `30`) |
 | `--active` | skip the learning period |
 | `--no-enforce` | observe only, do not touch XDP |
-| `--no-enforce-one-way` | report user-agent, scanner, injection, duplicate-header, registration-scan and auth-volume evidence, but do not block it (spoofable source); response-based auth failures and APIBAN still enforce |
+| `--no-enforce-one-way` | report user-agent, scanner, injection, duplicate-header, registration-scan and auth-volume evidence, but do not block it (spoofable source); auth failures still enforce, because they count only when the credential echoes a nonce the server sent to that address, and so does APIBAN |
 | `--enforce-one-way` | override a config file that set `no_enforce_one_way: true` |
 | `--enforce-behavioural` | enforce a behavioural `Block` by writing the source into XDP for `block_ttl` (requires `--behavioural`) |
 | `--no-enforce-behavioural` | report behavioural verdicts only (default) |
@@ -926,7 +929,8 @@ for 443 does not cover 5061, and HEP over UDP covers no TCP.
 
 ```
 --- mode=PREVENTION packets=330 sip=98 responses=0 keepalive=232 not_sip=0
-    noise=12 (12%) injection=0 auth_att=142 auth_fail=5 auth_ok=97 auth_chal=104
+    noise=12 (12%) injection=0 auth_att=142 auth_fail=5 auth_unknown_nonce=0
+    auth_ok=97 auth_chal=104
     auth_volume=0 intl_ok=0 intl_fail=0 intl_unroutable=0 intl_unanswered=0
     invites=62 intl=62 unknown_country=20
     first_time=21 blocks=0 would_block=0 sources=3 ports={5060: 330}
@@ -941,6 +945,7 @@ for 443 does not cover 5061, and HEP over UDP covers no TCP.
 | `not_sip` | unclassified. **Should be ~0**; high means something is not understood |
 | `noise (%)` | how much the perimeter removed — the number behind a clean sngrep |
 | `auth_fail` / `auth_ok` / `auth_chal` | rejected credentials, accepted, challenges seen |
+| `auth_unknown_nonce` | of `auth_fail`, those that echoed no nonce the source was seen being sent: a spoofed source, a nonce issued before TFPS started or over an hour ago, or an answer path the capture does not see. They never count towards an `auth-failed` block |
 | `auth_volume` | sources condemned by the volume backstop |
 | `intl_ok` / `intl_fail` | international calls observed to complete / fail (the completion arm's fuel) |
 | `intl_unroutable` | of `intl_fail`, answered `403` or no-such-number (`404`/`484`/`604`…) — the discovery signature |
@@ -951,6 +956,13 @@ for 443 does not cover 5061, and HEP over UDP covers no TCP.
 | `sources` | distinct source IPs under watch |
 | `XDP: …` | what the kernel side actually did; `blocked_by_us` is what **this** process condemned; `reported`/`lost` are the drop events handed to userspace and the ones the ring buffer had no room for |
 | `still sending: …` | blocked sources seen dropping since start, and the most active of them with the kernel's drop count (exact while the per-source map has room; see below) |
+
+A block is recorded once, in the journal (`BLOCKED`) and in the database (`block_log`), and
+again when the source is condemned for another reason or after the block ended. `block_log` is
+bounded: 600 rows in a burst and one a second after that, 90 days, and the newest 200,000
+rows. Blocks placed beyond that rate are still enforced and still printed; they are missing
+from the database and from the `block` webhook, a `WARNING` says so, and `tfps_ctl stats`
+shows the total as `block_log_suppressed`.
 
 A packet dropped at XDP is invisible to everything below it, this process's own capture
 included, so the program reports what it drops on a ring buffer before dropping it. The
@@ -998,7 +1010,7 @@ Documented, not engineered away — a limitation stated plainly beats one that f
 | **IPv6** | the capture takes `ETH_P_IP` only; counted and warned about |
 | **IPv4 fragments** | not reassembled; any fragment (MF or offset) is counted and never judged. The softswitch may still reassemble the real message |
 | **802.1Q/QinQ tagged SIP** | XDP checks for EtherType 0x0800; run the tap on an untagged interface, or add tag handling before relying on enforcement there |
-| **spoofed source IP** | UDP source addresses are forgeable. Deploy BCP38/BCP84 or uRPF; otherwise one spoofed packet can trip a one-way block against another address. The block map is also a 65,536-entry LRU that a spoofed-source flood can churn. `--no-enforce-one-way` (or `no_enforce_one_way: true`) keeps those verdicts report-only |
+| **spoofed source IP** | UDP source addresses are forgeable. Deploy BCP38/BCP84 or uRPF; otherwise one spoofed packet can trip a one-way block against another address. The block map is also a 65,536-entry LRU that a spoofed-source flood can churn; an `ALARM` says when it is 80% full. `--no-enforce-one-way` (or `no_enforce_one_way: true`) keeps those verdicts report-only. `auth-failed` is not one of them: a rejected credential counts only when it echoes a digest nonce TFPS saw the server send to that same address, which a spoofer never receives. The rest are counted as `auth_unknown_nonce`. This is as strong as the server's nonces: if it gives several clients the same one (for example, a nonce derived only from the time), an attacker can obtain a valid one for itself, so make the server bind nonces to the client address or issue each one once |
 | **a broad international profile** | anomaly saturates by construction — a peer already calling 200 countries has no burst left |
 | **the first 30 days** | the behavioural layer's learning window, by design and announced |
 | **a low-and-slow mimic** | the residual gap no on-wire method closes — hence opt-in, TTL'd, unbannable |

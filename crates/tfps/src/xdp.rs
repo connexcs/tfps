@@ -95,6 +95,8 @@ pub struct Enforcer {
     /// What the program drops, as it reports it. `None` under a shared map — another
     /// product's program has no ring buffer of ours — or when the object predates it.
     drops: Option<DropSensor>,
+    /// What this process blocked and for what, so a source is recorded once per block.
+    pub recorded: crate::block_audit::Recorded,
 }
 
 /// Counters read from the kernel.
@@ -170,6 +172,7 @@ impl Enforcer {
         Ok(Self {
             mode: format!("shared map {}", path.display()),
             blocked_by_us: 0,
+            recorded: Default::default(),
             backend: Backend::Shared { map },
             attach: None,
             shared: Some((path.to_path_buf(), id)),
@@ -233,6 +236,7 @@ impl Enforcer {
         let mut me = Self {
             mode: format!("own program, XDP {mode} on {iface}"),
             blocked_by_us: 0,
+            recorded: Default::default(),
             backend: Backend::Own { bpf: Box::new(bpf) },
             attach: Some((mode.to_string(), iface.to_string())),
             shared: None,
@@ -360,6 +364,37 @@ impl Enforcer {
                 .map(|m| m.keys().count())
                 .unwrap_or(0),
         }
+    }
+
+    /// Whether `ip` is condemned right now. An unreadable map reads as "no": the caller then
+    /// places the block again, which is the safe direction.
+    pub fn is_blocked(&self, ip: Ipv4Addr) -> bool {
+        let until = match &self.backend {
+            Backend::Shared { map } => map.get(&u32::from_be_bytes(ip.octets()), 0).ok(),
+            Backend::Own { bpf } => bpf
+                .map("blocked")
+                .and_then(|m| BpfHashMap::<_, u32, u64>::try_from(m).ok())
+                .and_then(|m| m.get(&u32::from_ne_bytes(ip.octets()), 0).ok()),
+        };
+        until.is_some_and(|u| u == 0 || u > monotonic_ns())
+    }
+
+    /// How many entries of our own map are still in force. Expired ones stay in the map
+    /// until their source sends again, so this can be well under `blocked_count`.
+    pub fn live_blocks(&self) -> usize {
+        let Backend::Own { bpf } = &self.backend else {
+            return 0; // a shared map's size and entries belong to its owner
+        };
+        let now = monotonic_ns();
+        bpf.map("blocked")
+            .and_then(|m| BpfHashMap::<_, u32, u64>::try_from(m).ok())
+            .map(|m| {
+                m.iter()
+                    .flatten()
+                    .filter(|(_, until)| *until == 0 || *until > now)
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     /// Whether what the program drops can be seen at all. False under a shared map,

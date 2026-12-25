@@ -155,8 +155,19 @@ impl SourceFilter<'_> {
     }
 }
 
+/// Ceiling on `block_log` rows, applied at each checkpoint: about 40 MB with its indexes,
+/// and years of history for a normal host. Age alone does not bound the table.
+pub const MAX_BLOCK_LOG_ROWS: usize = 200_000;
+
+/// Rows one `prune_log_rows` may delete, so trimming a table that an earlier version let
+/// grow without limit does not stall the packet loop. Far above what
+/// `block_audit::RowBudget` lets in between two checkpoints.
+const PRUNE_ROWS_AT_ONCE: usize = 10_000;
+
 pub struct Store {
     conn: Connection,
+    /// How many audit rows may still be written (see `log_block`).
+    budget: std::cell::Cell<crate::block_audit::RowBudget>,
 }
 
 impl Store {
@@ -191,7 +202,10 @@ impl Store {
         conn.pragma_update(None, "secure_delete", "ON")
             .map_err(|e| format!("secure_delete: {e}"))?;
 
-        let me = Self { conn };
+        let me = Self {
+            conn,
+            budget: Default::default(),
+        };
         me.migrate()?;
         Ok(me)
     }
@@ -499,20 +513,34 @@ impl Store {
     /// evidence it works, and an audit table losing rows to a failure nobody
     /// prints is a record with holes that read as "nothing happened".
     /// `SPEC.md` §12 already says it: silence is an alarm.
+    ///
+    /// The write is synchronous on the packet loop, so it is rate-limited: `Ok(false)` means
+    /// the row was refused for that reason, which `log_suppressed` counts.
     pub fn log_block(
         &self,
         ts: u32,
         ip: Ipv4Addr,
         reason: &str,
         detail: &str,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        let mut budget = self.budget.get();
+        let allowed = budget.take(ts);
+        self.budget.set(budget);
+        if !allowed {
+            return Ok(false);
+        }
         self.conn
             .execute(
                 "INSERT INTO block_log (ts, ip, reason, detail) VALUES (?1, ?2, ?3, ?4)",
                 params![ts, ip.to_string(), reason, detail],
             )
-            .map(|_| ())
+            .map(|_| true)
             .map_err(|e| format!("writing block_log for {ip}: {e}"))
+    }
+
+    /// Blocks since start that were placed but not written, because of the rate limit.
+    pub fn log_suppressed(&self) -> u64 {
+        self.budget.get().suppressed
     }
 
     /// Deletes old audit rows. Without this the file grows forever — which is what
@@ -520,6 +548,18 @@ impl Store {
     pub fn prune_log(&self, older_than: u32) -> usize {
         self.conn
             .execute("DELETE FROM block_log WHERE ts < ?1", params![older_than])
+            .unwrap_or(0)
+    }
+
+    /// Deletes the oldest audit rows beyond the newest `keep`.
+    pub fn prune_log_rows(&self, keep: usize) -> usize {
+        self.conn
+            .execute(
+                "DELETE FROM block_log WHERE rowid <= MIN(
+                     (SELECT rowid FROM block_log ORDER BY rowid DESC LIMIT 1 OFFSET ?1),
+                     (SELECT MIN(rowid) FROM block_log) + ?2 - 1)",
+                params![keep as i64, PRUNE_ROWS_AT_ONCE as i64],
+            )
             .unwrap_or(0)
     }
 
@@ -636,7 +676,10 @@ impl Store {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )
         .map_err(|e| format!("opening {} read-only: {e}", path.display()))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            budget: Default::default(),
+        })
     }
 
     /// Learned pairs, filtered the way an operator searches: by peer, by A-number
@@ -1429,6 +1472,55 @@ mod tests {
             .query_row("SELECT count(*) FROM block_log", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn the_audit_log_is_pruned_by_row_count_oldest_first() {
+        let path = tmp().with_extension("rows.db");
+        let _ = std::fs::remove_file(&path);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.prune_log_rows(3), 0, "an empty table");
+        for i in 1..=10 {
+            s.log_block(i, Ipv4Addr::from(i), "scanner", "x").unwrap();
+        }
+        assert_eq!(s.prune_log_rows(10), 0, "at the ceiling, nothing goes");
+        assert_eq!(s.prune_log_rows(3), 7);
+        let left: Vec<u32> = s.blocks(50, None).unwrap().iter().map(|r| r.ts).collect();
+        assert_eq!(left, [10, 9, 8], "the newest stay");
+
+        // A table left huge by an earlier version goes in slices.
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 11 UNION ALL SELECT i + 1 FROM n WHERE i < 25010)
+                 INSERT INTO block_log SELECT i, '192.0.2.1', 'scanner', 'x' FROM n",
+                [],
+            )
+            .unwrap();
+        while s.prune_log_rows(3) > 0 {}
+        assert_eq!(count(&s, "block_log"), 3);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_flood_of_blocks_is_not_written_without_limit() {
+        let path = tmp().with_extension("flood.db");
+        let _ = std::fs::remove_file(&path);
+        let s = Store::open(&path).unwrap();
+        let written = (0..5_000u32)
+            .filter(|i| {
+                s.log_block(1_000, Ipv4Addr::from(*i), "scanner", "x")
+                    .unwrap()
+            })
+            .count();
+        assert!((500..1_000).contains(&written), "{written}");
+        assert_eq!(count(&s, "block_log"), written as i64);
+        assert_eq!(s.log_suppressed(), 5_000 - written as u64);
+        assert!(
+            s.log_block(1_002, Ipv4Addr::new(192, 0, 2, 1), "scanner", "x")
+                .unwrap(),
+            "a later block is recorded again"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

@@ -486,7 +486,13 @@ pub fn cursor_path(ctx: &Ctx) -> PathBuf {
 pub fn run(ctx: &Ctx, urls: &[String], every: Duration, stats: Arc<Stats>) {
     let sender = Sender::start(urls, &Retry::default(), QUEUE, Arc::clone(&stats));
     let mut watcher = Watcher::new(host_name());
-    let manual_dir = crate::ctl::manual_dir(ctx);
+    let manual_dir = loop {
+        match crate::ctl::manual_dir(ctx) {
+            Ok(dir) => break dir,
+            Err(e) => eprintln!("tfps_ctl serve: webhooks wait: {e}"),
+        }
+        std::thread::sleep(every);
+    };
     let cursor_file = cursor_path(ctx);
     // `saved` is what is on disk, as far as is known: `None` until a write
     // succeeds, so a failed write is tried again at the next idle poll instead

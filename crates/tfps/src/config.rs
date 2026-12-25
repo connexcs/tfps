@@ -313,16 +313,16 @@ pub enum Loaded {
     File(Box<Config>, PathBuf),
     /// Absent — normal and expected.
     Absent,
-    /// Present but unreadable. **Never silent**: broken configuration ignored quietly
-    /// makes the operator believe they declared something that does not apply.
+    /// Present but unreadable. **Never replaced by defaults**: they drop `ignoreip` and
+    /// `no_enforce_one_way`, so enforcing with them blocks what the operator exempted. The
+    /// daemon refuses to start.
     Broken(String),
 }
 
 pub fn load(path: &Path) -> Loaded {
-    if !path.exists() {
-        return Loaded::Absent;
-    }
     match std::fs::read_to_string(path) {
+        // Only this is absence. A path that cannot be examined is a broken file.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::Absent,
         Err(e) => Loaded::Broken(format!("reading {}: {e}", path.display())),
         Ok(txt) => match serde_json::from_str::<Config>(&txt) {
             Ok(c) => Loaded::File(Box::new(c), path.to_path_buf()),
