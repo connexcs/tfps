@@ -322,21 +322,38 @@ fn split_header(line: &[u8]) -> Option<(&str, &[u8])> {
     Some((name, &line[colon + 1..]))
 }
 
-/// A trimmed value as text, borrowed whenever it is valid UTF-8.
+/// Marks an escaped byte in the output of `text`.
+const ESCAPE: char = char::REPLACEMENT_CHARACTER;
+
+/// A trimmed value as text, borrowed unless it holds invalid UTF-8 or `ESCAPE` itself.
 ///
-/// An invalid byte must not hide the message, so it is kept as the character with the same
-/// number. U+FFFD would be the usual choice, but it would make different values equal, and
-/// the extensions and transactions counted here are told apart by their text.
+/// An invalid byte must not hide the message, and it must not make two values equal either:
+/// the extensions and transactions counted here are told apart by their text. So byte `0xNN`
+/// becomes `ESCAPE` and the private-use character U+E0NN, and an `ESCAPE` that was really on
+/// the wire is doubled. Every value then has a text of its own, valid ones included. The
+/// characters added are neither ASCII nor whitespace, so they cannot complete a pattern or
+/// cut a parameter short.
 fn text(raw: &[u8]) -> Cow<'_, str> {
+    let raw = raw.trim_ascii();
     if let Ok(s) = core::str::from_utf8(raw) {
-        return Cow::Borrowed(s.trim());
+        if !s.contains(ESCAPE) {
+            return Cow::Borrowed(s);
+        }
     }
-    let mut out = String::with_capacity(raw.len() + 8);
+    let mut out = String::with_capacity(raw.len() + 16);
     for chunk in raw.utf8_chunks() {
-        out.push_str(chunk.valid());
-        out.extend(chunk.invalid().iter().map(|b| char::from(*b)));
+        for c in chunk.valid().chars() {
+            out.push(c);
+            if c == ESCAPE {
+                out.push(ESCAPE);
+            }
+        }
+        for b in chunk.invalid() {
+            out.push(ESCAPE);
+            out.extend(char::from_u32(0xE000 + u32::from(*b)));
+        }
     }
-    Cow::Owned(out.trim().to_string())
+    Cow::Owned(out)
 }
 
 fn parse_response(buf: &[u8]) -> Option<Response<'_>> {
@@ -741,7 +758,7 @@ mod tests {
         };
         assert_eq!(r.status, 401);
         assert_eq!(r.via_branch(), Some("z"));
-        assert_eq!(r.call_id.as_deref(), Some("c\u{e9}"));
+        assert_eq!(r.call_id.as_deref(), Some("c\u{fffd}\u{e0e9}"));
     }
 
     #[test]
@@ -756,6 +773,59 @@ mod tests {
         };
         assert!(to(0x80).is_some());
         assert_ne!(to(0x80), to(0x81));
+    }
+
+    #[test]
+    fn no_two_wire_values_have_the_same_text() {
+        // An invalid byte against the character with its number, against the escape written
+        // out in valid UTF-8, and against U+FFFD; and mixtures of those.
+        let mut wire: Vec<Vec<u8>> = (0x80..=0xffu8).map(|b| vec![b]).collect();
+        for s in [
+            "\u{ff}",
+            "\u{80}",
+            "\u{a0}",
+            "\u{e0ff}",
+            "\u{fffd}",
+            "\u{fffd}\u{fffd}",
+            "\u{fffd}\u{e0ff}",
+            "\u{fffd}\u{fffd}\u{e0ff}",
+        ] {
+            wire.push(s.as_bytes().to_vec());
+            wire.push([s.as_bytes(), b"\xff"].concat());
+            wire.push([b"\xff", s.as_bytes()].concat());
+        }
+        wire.sort();
+        wire.dedup();
+        let texts: std::collections::HashSet<_> = wire.iter().map(|w| text(w)).collect();
+        assert_eq!(texts.len(), wire.len());
+    }
+
+    #[test]
+    fn an_invalid_byte_and_its_valid_lookalike_are_different_transactions() {
+        let key = |branch: &[u8]| {
+            let m = [b"SIP/2.0 401 X\r\nVia: h;branch=", branch, b"\r\n\r\n"].concat();
+            let Some(Message::Response(r)) = parse(&m) else {
+                panic!("must parse");
+            };
+            transaction_key(r.via_branch(), None, None).unwrap()
+        };
+        assert_ne!(key(b"z\xff"), key("z\u{ff}".as_bytes()));
+        assert_ne!(key(b"z\xff"), key("z\u{fffd}\u{e0ff}".as_bytes()));
+        // Not cut short at a byte whose character would be whitespace.
+        assert_ne!(key(b"z\xa01"), key(b"z\xa02"));
+    }
+
+    #[test]
+    fn a_folded_lower_via_does_not_reach_the_topmost_one() {
+        // The topmost Via has no branch, so one taken from the hop below would be used.
+        let msg = "SIP/2.0 401 Unauthorized\r\nVia: SIP/2.0/UDP top\r\n\
+                   Via: SIP/2.0/UDP lower\r\n ;branch=LOWER\r\n\
+                   Call-ID: c\r\nCSeq: 1 REGISTER\r\n\r\n";
+        let Some(Message::Response(r)) = parse(msg.as_bytes()) else {
+            panic!("must parse");
+        };
+        assert_eq!(r.via.as_deref(), Some("SIP/2.0/UDP top"));
+        assert_eq!(r.via_branch(), None);
     }
 
     #[test]

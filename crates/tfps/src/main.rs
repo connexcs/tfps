@@ -476,11 +476,22 @@ fn main() -> ExitCode {
     for id in &extra_scanners {
         engine.noise_filter.add_scanner(id);
     }
+    let mut refused_plans = 0usize;
     for (ip, plan) in &args.peer_plans {
-        engine.declare_dial_plan(*ip, plan.clone());
+        refused_plans += usize::from(!engine.declare_dial_plan(*ip, plan.clone()));
+    }
+    if refused_plans > 0 {
+        eprintln!(
+            "ALARM: {refused_plans} declared peers are over the limit of {} and use the default \
+             dial plan",
+            tfps_core::engine::MAX_DECLARED_PEERS
+        );
     }
     if !args.peer_plans.is_empty() {
-        say!("  declared plans    : {} peers", args.peer_plans.len());
+        say!(
+            "  declared plans    : {} peers",
+            args.peer_plans.len() - refused_plans
+        );
     }
     if let Some(path) = args.signatures.as_ref() {
         match std::fs::read_to_string(path) {

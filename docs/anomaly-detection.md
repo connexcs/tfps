@@ -546,10 +546,10 @@ turn a cold source into a warm one.
 
 `MAX_PEERS = 10_000`. When full, the least recently seen sources are evicted (`peers_evicted`)
 to make room. A source with a learned baseline is kept seven days longer than one without, as
-long as such sources are not more than half the table, and a source with a declared dial plan
-is never evicted. An evicted source that returns starts a fresh baseline, which replaces the
-stored one at the next checkpoint. A new source is refused (`peers_dropped`) only when declared
-peers fill the table.
+long as such sources are not more than half of the undeclared part of the table. A source with
+a declared dial plan is never evicted, and at most 5,000 are accepted (an `ALARM` at start says
+how many were not). An evicted source that returns starts a fresh baseline, which replaces the
+stored one at the next checkpoint. `peers_dropped` counts restored sources that did not fit.
 
 ---
 
@@ -692,7 +692,7 @@ tfps --behavioural --active --enforce-behavioural # block now; do not do this on
 - `tfps_ctl stats` → `CALIBRATION`: `theta0_prefix`, `theta0_range`, `theta0c`,
   `prior_mean`. Falling novelty rates are normal as the population matures.
 - `peers_evicted` > 0: the source table reached its ceiling; suspect spoofing or an undersized
-  ceiling. `peers_dropped` > 0: declared peers alone fill it.
+  ceiling. `peers_dropped` > 0: the store held more sources than fit at start.
 
 ### 11.3 Tuning: what is actually adjustable
 

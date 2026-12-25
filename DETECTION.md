@@ -177,8 +177,8 @@ and outcome come from.
    `\r\n` **and** on bare `\n`, because real-world stacks emit both;
 2. the request line must be `METHOD Request-URI SIP/x.y` — three tokens separated by any run
    of spaces or tabs, with the version starting `SIP/` in either case;
-3. a byte that is not valid UTF-8 affects only the header it is in, and is kept as the
-   character with the same number, so two values that differ only there stay different;
+3. a byte that is not valid UTF-8 affects only the header it is in, and is escaped, so two
+   values that differ on the wire always stay different;
 4. headers are read until the first empty line. **The body is never read** — SDP is
    irrelevant to every decision this system makes.
 
@@ -528,7 +528,7 @@ minutes.
 | ceiling | value | behaviour on reaching it |
 |---|---|---|
 | pairs per peer | 50,000 | prune pairs unseen for over an hour; if still full, refuse the new pair and count `pairs_dropped` |
-| distinct peers | 10,000 | evict the least recently seen peers and count `peers_evicted`; refuse and count `peers_dropped` only if declared peers fill the table |
+| distinct peers | 10,000 | evict the least recently seen peers and count `peers_evicted`; at most 5,000 may have a declared dial plan; a restored peer that does not fit is counted in `peers_dropped` |
 
 The prune is the right shape for the attack: pairs seen once and never again — the exact
 signature of A-number rotation — fall out on their own, while legitimate pairs that come
@@ -539,9 +539,11 @@ non-zero `pairs_dropped` is itself the symptom of a rotation attack.
 A peer's address can be spoofed over UDP, so anyone can fill the peer table; refusing new
 peers there would switch the stateful rules off for everyone else. Eviction removes a
 sixteenth of the table at a time, so its cost per packet stays small. A peer seen more than
-once is kept ten minutes longer than a one-packet source, and one with a learned behavioural
-baseline seven days longer, as long as those are not more than half the table. A peer with a
-declared dial plan is never evicted.
+once, with a rejected credential, or waiting for an answer (up to 32 s) is kept ten minutes
+longer than a one-packet source. One with a learned behavioural baseline is kept seven days
+longer, as long as those are not more than half of the undeclared part of the table. A peer
+with a declared dial plan is never evicted, so at most 5,000 are accepted: past that, the
+start prints an `ALARM` and the rest use the default plan.
 
 The ceilings also apply on restore from SQLite: persisted state cannot be used to walk
 around the limit.
