@@ -154,6 +154,12 @@ require_trusted_checkout() {
             || die "$p is writable by its group or by everyone; refusing to install from it.
            If you trust what is in the checkout:  chmod -R go-w '$1'"
     done
+    # The same for everything beneath it: a build from this checkout runs its build
+    # scripts as root, so any file in the tree counts, not only the ones named above.
+    bad=$(find "$1" ! -type l \( \( ! -user 0 ! -user "${SUDO_UID:-0}" \) -o -perm -020 -o -perm -002 \) -print -quit) \
+        || die "cannot check the files in $1"
+    [ -z "$bad" ] || die "$bad is writable by its group or by everyone, or belongs to another user; refusing to install from this checkout.
+           If you trust what is in the checkout:  chmod -R go-w '$1'"
 }
 
 unpack_tarball() {
