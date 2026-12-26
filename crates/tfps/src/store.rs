@@ -323,6 +323,17 @@ impl Store {
 
     /// Records addresses from the feed, so they can be re-applied after a restart.
     pub fn apiban_add(&mut self, ips: &[Ipv4Addr], ts: u32) -> Result<(), String> {
+        self.apiban_save(ips, ts, None)
+    }
+
+    /// Records addresses from the feed and, in the same transaction, a `meta` entry as
+    /// (key, value): the feed's resume point. Both are written or neither is.
+    pub fn apiban_save(
+        &mut self,
+        ips: &[Ipv4Addr],
+        ts: u32,
+        cursor: Option<(&str, &str)>,
+    ) -> Result<(), String> {
         let tx = self
             .conn
             .transaction()
@@ -336,20 +347,33 @@ impl Store {
                     .map_err(|e| format!("writing apiban_ip: {e}"))?;
             }
         }
+        if let Some((key, value)) = cursor {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+                params![key, value],
+            )
+            .map_err(|e| format!("writing meta.{key}: {e}"))?;
+        }
         tx.commit().map_err(|e| format!("commit: {e}"))
     }
 
-    /// The feed addresses still worth applying. `since` bounds how stale an entry may be —
-    /// APIBAN is a rolling list of hotspots, not a permanent verdict on an address.
-    pub fn apiban_since(&self, since: u32) -> Result<Vec<Ipv4Addr>, String> {
+    /// The feed addresses still worth applying, as (ip, when the feed last gave it). `since` bounds how stale an entry may be —
+    /// APIBAN is a rolling list of hotspots, not a permanent verdict on an address. Newest
+    /// first, so that a caller with room for only some keeps the freshest.
+    pub fn apiban_since(&self, since: u32) -> Result<Vec<(Ipv4Addr, u32)>, String> {
         let mut st = self
             .conn
-            .prepare("SELECT ip FROM apiban_ip WHERE ts >= ?1")
+            .prepare("SELECT ip, ts FROM apiban_ip WHERE ts >= ?1 ORDER BY ts DESC")
             .map_err(|e| format!("reading apiban_ip: {e}"))?;
         let rows = st
-            .query_map(params![since], |r| r.get::<_, String>(0))
+            .query_map(params![since], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+            })
             .map_err(|e| format!("iterating apiban_ip: {e}"))?;
-        Ok(rows.flatten().filter_map(|s| s.parse().ok()).collect())
+        Ok(rows
+            .flatten()
+            .filter_map(|(ip, ts)| ip.parse().ok().map(|ip| (ip, ts)))
+            .collect())
     }
 
     /// Persists the known-good registered peers.
@@ -1277,22 +1301,25 @@ mod tests {
         let now = 100 * day;
         {
             let mut s = Store::open(&path).unwrap();
-            s.apiban_add(&[Ipv4Addr::new(45, 134, 144, 130)], now - 2 * day)
-                .unwrap();
             s.apiban_add(&[Ipv4Addr::new(185, 243, 5, 75)], now - 30 * day)
+                .unwrap();
+            s.apiban_add(&[Ipv4Addr::new(45, 134, 144, 130)], now - 2 * day)
                 .unwrap();
         }
         let s = Store::open(&path).unwrap();
         let fresh = s.apiban_since(now - 7 * day).unwrap();
         assert_eq!(
             fresh,
-            vec![Ipv4Addr::new(45, 134, 144, 130)],
+            vec![(Ipv4Addr::new(45, 134, 144, 130), now - 2 * day)],
             "stale entries stay out"
         );
         assert_eq!(
-            s.apiban_since(0).unwrap().len(),
-            2,
-            "but they are still on file"
+            s.apiban_since(0).unwrap(),
+            vec![
+                (Ipv4Addr::new(45, 134, 144, 130), now - 2 * day),
+                (Ipv4Addr::new(185, 243, 5, 75), now - 30 * day)
+            ],
+            "but they are still on file, newest first"
         );
         assert_eq!(s.apiban_prune(now - 7 * day), 1);
         assert_eq!(
@@ -1301,6 +1328,39 @@ mod tests {
             "pruning removed the old one"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feed_addresses_and_their_resume_point_are_written_together_or_not_at_all() {
+        let p = tmp().with_extension("apiban-save.db");
+        let _ = std::fs::remove_file(&p);
+        let mut s = Store::open(&p).unwrap();
+        let ip = Ipv4Addr::new(45, 134, 144, 130);
+        s.apiban_save(&[ip], 100, Some(("apiban_id", "200")))
+            .unwrap();
+        assert_eq!(s.apiban_since(0).unwrap(), [(ip, 100)]);
+        assert_eq!(s.meta_get("apiban_id").as_deref(), Some("200"));
+
+        let refuse = |s: &Store, table: &str| {
+            s.conn
+                .execute_batch(&format!(
+                    "DROP TRIGGER IF EXISTS refuse;
+                     CREATE TRIGGER refuse BEFORE INSERT ON {table}
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+                ))
+                .unwrap();
+        };
+        let other = Ipv4Addr::new(185, 243, 5, 75);
+        for table in ["apiban_ip", "meta"] {
+            refuse(&s, table);
+            assert!(s
+                .apiban_save(&[other], 100, Some(("apiban_id", "300")))
+                .is_err());
+            assert_eq!(s.apiban_since(0).unwrap(), [(ip, 100)], "{table}");
+            assert_eq!(s.meta_get("apiban_id").as_deref(), Some("200"), "{table}");
+        }
+        drop(s);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
