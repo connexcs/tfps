@@ -24,10 +24,30 @@ RestartSec=5
 AmbientCapabilities=CAP_NET_RAW CAP_BPF CAP_NET_ADMIN CAP_SYS_ADMIN
 CapabilityBoundingSet=CAP_NET_RAW CAP_BPF CAP_NET_ADMIN CAP_SYS_ADMIN
 NoNewPrivileges=yes
-ProtectSystem=full
+# Writes go to the state and runtime directories above and nowhere else. If `db`
+# or `manual_log_dir` in the configuration is elsewhere, add that directory with
+# ReadWritePaths= in a drop-in (systemctl edit tfps), or nothing is recorded.
+# /sys stays writable under `strict`, so a map pinned in /sys/fs/bpf still opens.
+ProtectSystem=strict
 ReadOnlyPaths=/etc/tfps
 ProtectHome=yes
 PrivateTmp=yes
+
+# Further hardening, none of it touching BPF, XDP or packet sockets. Not yet run
+# on every supported kernel and systemd: if the daemon fails to start, or reports
+# enforcement INACTIVE, remove them one at a time to find the one that matters.
+# Left out on purpose until tested with BPF and XDP: ProtectKernelTunables,
+# PrivateDevices, MemoryDenyWriteExecute, SystemCallFilter.
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+# AF_PACKET captures, AF_NETLINK attaches XDP, AF_INET/AF_INET6 are HEP, DNS and
+# HTTPS for APIBAN, AF_UNIX is the journal.
+RestrictAddressFamilies=AF_PACKET AF_INET AF_INET6 AF_UNIX AF_NETLINK
 MemoryMax=192M
 
 StandardOutput=journal

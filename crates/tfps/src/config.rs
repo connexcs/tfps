@@ -20,6 +20,7 @@
 //!   "behavioural": false,
 //!   "enforce_behavioural": false,
 //!   "no_enforce_one_way": false,
+//!   "auth_fail_on_403": false,
 //!   "apiban_key": "...",
 //!   "learn_days": 30,
 //!   "block_ttl": 3600,
@@ -110,6 +111,12 @@ pub struct Config {
     /// keep enforcing. Off by default: the current product blocks one-way evidence.
     #[serde(default)]
     pub no_enforce_one_way: bool,
+    /// Count a `403` answering a `REGISTER` that carried a credential as a rejected
+    /// credential, like a `401`/`407`. Off by default: turn it on only when the
+    /// softswitch refuses a wrong password with `403`, and never answers `403` to a
+    /// correct one (a disabled account, an address restriction).
+    #[serde(default)]
+    pub auth_fail_on_403: bool,
     pub apiban_key: Option<String>,
     pub learn_days: Option<u32>,
     pub block_ttl: Option<u64>,
@@ -127,6 +134,8 @@ pub struct Config {
     #[serde(default)]
     pub reapply_manual_bans: bool,
     pub xdp_obj: Option<PathBuf>,
+    /// Another product's pinned drop map to enforce through, instead of our own XDP
+    /// program. Only used when set: a pin that merely exists is ignored.
     pub drop_map: Option<PathBuf>,
     /// The optional JSON-over-HTTP API served by `tfps_ctl serve`. The daemon
     /// itself ignores this section: the API is a separate process.
@@ -161,7 +170,9 @@ pub enum HepTransport {
 ///
 /// **Off unless `enabled` is true.** Anyone who can send to the listener can get
 /// an address blocked, so it listens on loopback by default, drops senders not
-/// in `allow_from`, and can require a shared secret (`auth_key`).
+/// in `allow_from`, and can require a shared secret (`auth_key`). The secret is
+/// required whenever `listen` or any `allow_from` entry is not a loopback address:
+/// without it the listener does not start. See [`HepConfig::problem`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HepConfig {
@@ -177,7 +188,8 @@ pub struct HepConfig {
     /// seen on the wire.
     #[serde(default = "default_hep_transports")]
     pub transports: Vec<HepTransport>,
-    /// A shared secret every packet must carry (HEP chunk 14). Default: none.
+    /// A shared secret every packet must carry (HEP chunk 14), in clear. Default:
+    /// none, which is accepted only when everything above is loopback.
     pub auth_key: Option<String>,
 }
 
@@ -197,11 +209,29 @@ impl HepConfig {
     /// A setting that would make the listener less safe than it says it is, or
     /// `None`. An empty `auth_key` would be announced as "required" while any
     /// packet with an empty chunk 14 passes it, so it is refused, not ignored.
+    ///
+    /// Without a key, `allow_from` is the only check, and it reads a UDP source
+    /// address, which the network can forge unless it is loopback. So a keyless
+    /// listener must be loopback on both sides.
     pub fn problem(&self) -> Option<String> {
-        self.auth_key
-            .as_deref()
-            .is_some_and(str::is_empty)
-            .then(|| "`hep.auth_key` is empty; remove it, or set a real secret".to_string())
+        match self.auth_key.as_deref() {
+            Some("") => {
+                return Some("`hep.auth_key` is empty; remove it, or set a real secret".to_string())
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        let remote = if !self.listen.ip().is_loopback() {
+            format!("`hep.listen` is {}", self.listen)
+        } else {
+            let sender = self.allow_from.iter().find(|ip| !ip.is_loopback())?;
+            format!("`hep.allow_from` has {sender}")
+        };
+        Some(format!(
+            "{remote}, which is not loopback, and `hep.auth_key` is not set, so a forged packet \
+             could get any address blocked; set `hep.auth_key` to a secret the sender also \
+             sends, or use only loopback addresses in `hep.listen` and `hep.allow_from`"
+        ))
     }
 }
 
@@ -319,13 +349,46 @@ pub enum Loaded {
     Broken(String),
 }
 
+/// The warning for a configuration that holds a secret other users can read, or `None`.
+///
+/// A warning and not a refusal: an installed server must keep starting.
+fn exposed_secret(path: &Path, c: &Config) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut held = Vec::new();
+    if c.apiban_key.is_some() {
+        held.push("apiban_key");
+    }
+    if c.hep.as_ref().is_some_and(|h| h.auth_key.is_some()) {
+        held.push("hep.auth_key");
+    }
+    let mode = std::fs::metadata(path).ok()?.permissions().mode();
+    if held.is_empty() || mode & 0o044 == 0 {
+        return None;
+    }
+    Some(format!(
+        "WARNING: {} holds {} and is readable by other users (mode {:04o}). \
+         Fix it with: chmod 600 {}",
+        path.display(),
+        held.join(" and "),
+        mode & 0o7777,
+        path.display()
+    ))
+}
+
 pub fn load(path: &Path) -> Loaded {
     match std::fs::read_to_string(path) {
         // Only this is absence. A path that cannot be examined is a broken file.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded::Absent,
         Err(e) => Loaded::Broken(format!("reading {}: {e}", path.display())),
         Ok(txt) => match serde_json::from_str::<Config>(&txt) {
-            Ok(c) => Loaded::File(Box::new(c), path.to_path_buf()),
+            Ok(c) => {
+                if let Some(w) = exposed_secret(path, &c) {
+                    // Once per process: `serve` loads the file again for every listing.
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| eprintln!("{w}"));
+                }
+                Loaded::File(Box::new(c), path.to_path_buf())
+            }
             Err(e) => Loaded::Broken(format!("{}: {e}", path.display())),
         },
     }
@@ -337,6 +400,34 @@ mod tests {
 
     fn parse(s: &str) -> Result<Config, String> {
         serde_json::from_str(s).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_secret_others_can_read_is_warned_about() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!("tfps-config-mode-{}", std::process::id()));
+        let warning = |json: &str, mode: u32| {
+            std::fs::write(&path, json).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(matches!(load(&path), Loaded::File(..)), "still loads");
+            exposed_secret(&path, &parse(json).unwrap())
+        };
+        let apiban = r#"{"apiban_key": "k3y"}"#;
+        for mode in [0o644, 0o640, 0o604] {
+            let w = warning(apiban, mode).expect("warns");
+            assert!(w.starts_with("WARNING") && w.contains("apiban_key"), "{w}");
+            assert!(
+                w.contains(&format!("chmod 600 {}", path.display())),
+                "names the file and the fix: {w}"
+            );
+            assert!(!w.contains("k3y"), "never the secret itself: {w}");
+        }
+        assert_eq!(warning(apiban, 0o600), None);
+        assert!(warning(r#"{"hep": {"auth_key": "k3y"}}"#, 0o644)
+            .expect("warns")
+            .contains("hep.auth_key"));
+        assert_eq!(warning("{}", 0o644), None, "nothing secret in it");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -545,6 +636,29 @@ mod tests {
         assert!(with("\"\"").problem().is_some(), "empty");
         assert!(with("\"s3cret\"").problem().is_none());
         assert!(with("null").problem().is_none(), "absent is not a problem");
+    }
+
+    #[test]
+    fn hep_beyond_loopback_needs_a_key() {
+        let hep = |listen: &str, allow_from: &[&str], key: Option<&str>| HepConfig {
+            enabled: true,
+            listen: listen.parse().unwrap(),
+            allow_from: allow_from.iter().map(|a| a.parse().unwrap()).collect(),
+            auth_key: key.map(str::to_string),
+            ..HepConfig::default()
+        };
+        for (listen, allow_from, names) in [
+            ("10.0.0.2:9061", &["127.0.0.1"][..], "10.0.0.2:9061"),
+            ("0.0.0.0:9061", &["127.0.0.1"], "0.0.0.0:9061"),
+            ("127.0.0.1:9061", &["127.0.0.1", "10.0.0.3"], "10.0.0.3"),
+        ] {
+            let p = hep(listen, allow_from, None).problem().expect(names);
+            assert!(p.contains(names) && p.contains("set `hep.auth_key`"), "{p}");
+            assert_eq!(hep(listen, allow_from, Some("s3cret")).problem(), None);
+        }
+        // Loopback on both sides needs none: OpenSIPS on this host may not send one.
+        let local = hep("127.0.0.1:9061", &["127.0.0.1", "127.0.0.2"], None);
+        assert_eq!(local.problem(), None);
     }
 
     #[test]

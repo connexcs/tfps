@@ -191,7 +191,8 @@ bursts to strange destinations are normal there, and poison itself.
 a `401` with a nonce and is resent with `Authorization`. Counting challenges would block
 every customer.
 
-What counts is a request that **carried a credential and was answered `401`/`407` anyway**:
+What counts is a request that **carried a credential and was answered `401`/`407` anyway**
+(and, with `"auth_fail_on_403": true`, a `REGISTER` with a credential answered `403`):
 
 ```
 REGISTER (no Authorization)  →  401 + nonce     the normal handshake, ignored
@@ -199,7 +200,12 @@ REGISTER (Authorization)     →  200 OK          accepted — the count is clea
 REGISTER (Authorization)     →  401 again       a rejected password. This is the signal.
 ```
 
-Five rejections in ten minutes condemn the source — `fail2ban`'s `maxretry`/`findtime` for
+The credential must also echo a digest nonce that TFPS saw the server send to that same
+address. Over UDP the source can be spoofed, and a spoofer never receives that nonce, so its
+rejections are reported as `auth_unknown_nonce` and block nobody.
+
+Five rejections for one extension in ten minutes, or thirty over all of them, condemn the
+source — `fail2ban`'s `maxretry`/`findtime` for
 the Asterisk jail, deliberately, but read off the wire instead of a log the softswitch may
 not be writing. Requests are matched to responses by the `Via` branch (RFC 3261 §17.1.3),
 falling back to `Call-ID` + `CSeq`. A retransmitted `401` counts once; an accepted credential
@@ -350,6 +356,7 @@ integrations. Never **policy** configuration, which would say what fraud is.
   "behavioural": false,
   "enforce_behavioural": false,
   "no_enforce_one_way": false,
+  "auth_fail_on_403": false,
   "apiban_key": "optional-key",
 
   "learn_days": 30,
@@ -380,6 +387,38 @@ exits with status 2 and does not attach XDP, because the defaults would drop you
 `tfps_ctl ban` and `tfps_ctl serve` refuse in the same way. An absent file is normal and means
 the defaults. An invalid peer IP is a startup warning. (Renamed fields keep an alias, so a
 config from an earlier version still loads.)
+
+The file should be readable by root only (`chmod 600`): when it holds `apiban_key` or
+`hep.auth_key` and other users can read it, a `WARNING` says so at startup.
+
+The service may write only under `/var/lib/tfps` and `/run/tfps` (`ProtectSystem=strict` in
+`tfps.service`). If `db` or `manual_log_dir` is somewhere else, allow that directory with
+`systemctl edit tfps`:
+
+```ini
+[Service]
+ReadWritePaths=/srv/tfps
+```
+
+### `drop_map` — enforcing through another product's XDP program
+
+One interface holds one XDP program. If another product already runs one and pins its drop
+map (a `hash<u32,u64>`), set `"drop_map": "/sys/fs/bpf/…"` (or `--drop-map`) and TFPS writes
+its blocks into that map instead of loading its own program. This is **opt-in**: a pinned map
+that merely exists is ignored, with one line in the journal saying so, because a pin does not
+prove that anything enforces through it.
+
+At startup TFPS checks that a loaded XDP program uses the map you named. If none does, or the
+map cannot be opened, TFPS does not attach its own program instead: it raises the
+`enforcement INACTIVE` alarm and only observes. The check is made once, so **the other product
+has to be running first**: if it loads its program after TFPS started, restart TFPS
+(`systemctl restart tfps`), and to get the order right at boot add `After=other.service` with
+`systemctl edit tfps`. What TFPS cannot check is that the program is attached to the interface
+your SIP arrives on, or that it stays loaded afterwards. A map the program reaches only through
+another map (a map of maps) is not recognised as used.
+
+Blocks written to a shared map belong to that map: they stay in it, until they expire, after
+TFPS stops.
 
 ### `peers` — the dial plan per PBX
 
@@ -436,10 +475,21 @@ exemption shows as cold.
 The collaborative [APIBAN](https://apiban.org) list, fed by honeypots, on a **separate
 thread**: HTTP never touches the packet path. That is exactly where the 2023 TFPS died — a
 synchronous `rest_get()` per INVITE, ~26 INVITEs/s, any outage froze every call. Here the
-feed is resumed from its persisted cursor, re-applied for 7 days after a restart (so the
-integration never comes back protecting nothing), and honours `ignoreip`. The key is read
+feed is resumed from its persisted cursor, re-applied after a restart for what is left of each
+address's 7 days (so the integration never comes back protecting nothing), and honours `ignoreip`. The key is read
 only from the config file (installed `0600`); it is deliberately not a command-line flag,
 because argv is visible to local users and shell history.
+
+The feed is trusted only so far:
+
+- At most **20,000** of its addresses are held at once, restored ones included, so it cannot
+  push the daemon's own blocks out of the 65,536-entry map. At the limit the journal shows one
+  `ALARM`, polling goes on every five minutes, and the feed resumes where it stopped as its
+  older entries expire.
+- Addresses that are not public unicast (private, loopback, CGNAT, multicast, documentation
+  and other reserved ranges) are refused, and counted in the `APIBAN: … condemned` line.
+- With nothing to apply it (`--no-enforce`, or XDP did not attach) the feed is **not fetched**,
+  and the start-up report says so.
 
 ---
 
@@ -502,6 +552,7 @@ why).
 | `--no-enforce` | observe only, do not touch XDP |
 | `--no-enforce-one-way` | report user-agent, scanner, injection, duplicate-header, registration-scan and auth-volume evidence, but do not block it (spoofable source); auth failures still enforce, because they count only when the credential echoes a nonce the server sent to that address, and so does APIBAN |
 | `--enforce-one-way` | override a config file that set `no_enforce_one_way: true` |
+| `--auth-fail-on-403` | count a `403` answering a `REGISTER` with credentials as a failed login (or `"auth_fail_on_403": true`). Off by default: only for a softswitch that refuses a wrong password with `403` and never answers `403` to a correct one |
 | `--enforce-behavioural` | enforce a behavioural `Block` by writing the source into XDP for `block_ttl` (requires `--behavioural`) |
 | `--no-enforce-behavioural` | report behavioural verdicts only (default) |
 | `--config PATH` | configuration (default `/etc/tfps/config.json`) |
@@ -589,7 +640,10 @@ enforcement, and a bug in it cannot take the packet path down with it.
 loopback, need no entry). `allow_remote` must be `true` to listen on anything but loopback.
 `token_file` is optional: when set, every route but `/v1/health` needs
 `Authorization: Bearer <token>`, and the file must be readable by its owner only
-(`install -m 600 /dev/null /etc/tfps/api-token`, then write a long random token into it).
+(`install -m 600 /dev/null /etc/tfps/api-token`, then write a long random token into it) and
+belong to root or the user `serve` runs as. It is **required** to accept unbans beyond
+loopback: with `allow_remote` and `allow_unban` both on and no `token_file`, `serve` refuses
+to start.
 
 then start the unit the installer put in place but did not enable:
 
@@ -619,14 +673,19 @@ services, so the API can be stopped or upgraded without touching enforcement.
 Every document is exactly what the matching `tfps_ctl … --json` prints, and keeps its
 null-not-zero rule: an unreadable database is `null`, never `0`. Errors are
 `{"error":"…"}` with 400 (bad input), 401 (token missing or wrong), 403 (unban off, a
-request from a web page, or a `Host` not on the list), 404, 405, 408 (request not received
-within 10 s), 411, 413 (body over 64 KiB), 415 (not `application/json`), or 503 (tfps not
-running, enforcement inactive, the block map or database unreadable, or another full listing
-in progress). `/v1/unban` answers with one `unban --json` document per address:
+request from a web page, or a `Host` not on the list), 404, 405, 408 (request line and headers
+not received within 2 s, or the whole request within 10 s), 411, 413 (body over 64 KiB), 415
+(not `application/json`), 429 (too many connections from one address), or 503 (tfps not
+running, enforcement inactive, the block map or database unreadable, every worker busy, or
+another full listing in progress). `/v1/unban` answers with one `unban --json` document per address:
 **200** when every address was lifted, **422** when any was not blocked, **500** with
 `{"error":…,"results":[…]}` if the kernel failed part-way. At most 256 addresses per
 request; `source` defaults to `http`, and every unban lands in the same
-`manual_actions-YYYYMM.jsonl` record as one from the command line.
+`manual_actions-YYYYMM.jsonl` record as one from the command line. `source` is the caller's
+own word, so the record also carries `http_peer`, the address the request came from (behind a
+reverse proxy, the proxy's), which the server sets and the command line never has; and
+`operator`, the command line's default, is refused as a `source` with 400. Every
+`POST /v1/unban`, refused ones included, also writes one line to the journal.
 
 `/metrics` reports counts and never an address. From the kernel: the XDP counters
 (`tfps_xdp_seen_total`, `tfps_xdp_dropped_total`, `tfps_xdp_expired_total`), the number of
@@ -652,6 +711,11 @@ names a process that is gone) or enforcement is inactive, the block routes answe
 so. `/v1/status` takes the XDP attach mode and interface from the same file, and the
 `tfps_xdp_*` metrics read the counters map it names; with a shared map those counters are its
 owner's, and they are left out.
+
+The other `tfps_ctl` commands read the same file. If it is missing or unreadable they use the
+block map the running `tfps` process has open, and if that does not settle it they stop with an
+error rather than edit a map that may not be TFPS's: name a shared map with `--map PATH`, or
+restart `tfps`.
 
 ### Dashboard
 
@@ -694,7 +758,8 @@ To try it without a running daemon: `cargo run -p tfps --example dashboard_demo`
 ### Security model — read this before exposing it
 
 - **Loopback by default.** Listening on any other address needs `"allow_remote": true`;
-  without it `serve` refuses to start. With it, `serve` still logs a `WARNING` at startup.
+  without it `serve` refuses to start. With it, `serve` still logs a `WARNING` at startup,
+  and accepting unbans there needs a `token_file` too.
 - **`Host` is checked.** A request must name the listen address, `localhost` (on loopback)
   or a name in `hosts`; anything else gets 403. That stops a web page that rebinds its own
   name to this address (DNS rebinding) from reading the API.
@@ -709,9 +774,13 @@ To try it without a running daemon: `cargo run -p tfps --example dashboard_demo`
 - **Strict, bounded HTTP.** Requests are parsed by `httparse`; line endings other than
   CRLF, any `Transfer-Encoding`, and a repeated `Content-Length` or `Host` are refused, so a
   proxy and this server cannot read one request two ways. Four worker threads and a short
-  queue (a full one answers 503); reading a request and writing its response each have a
-  10-second deadline, so a slow client cannot hold a worker; an 8 KiB request head, a 64 KiB
-  body, one request per connection. Full `/v1/blocks` listings are streamed and take turns,
+  queue of 16 (a full one answers 503); an 8 KiB request head, a 64 KiB body, one request per
+  connection. A slow client can hold a worker, but not for long: 2 seconds to send the request
+  line and headers, 10 for the whole request, and 10 more to take the response. One address
+  may have 8 connections open or queued at once (more get 429), and one that waited in the
+  queue for over 10 seconds is answered 503 instead of served. So one address cannot fill the
+  queue, but it can still slow the API down for others, and several addresses together can
+  keep it busy: firewall the port, or let a reverse proxy absorb them. Full `/v1/blocks` listings are streamed and take turns,
   which keeps a full map (65,536 entries) at about 41 MB peak.
 - **Reduced privileges.** `tfps-api.service` keeps only `CAP_BPF` and `CAP_SYS_ADMIN`
   (opening the daemon's map by id), not the daemon's capture and attach capabilities, with
@@ -775,7 +844,9 @@ of a block. `host` is this machine's name.
 **Delivery.** Each URL has its own worker and a queue of 1,000 events, so a slow or dead
 endpoint delays no other. A URL's host is looked up in `/etc/hosts` first, then in DNS (A
 records, or AAAA when there are none); IPv4 addresses are tried before IPv6. An event is POSTed with a 5-second timeout and retried after 1, 2 and
-4 seconds; then it is dropped and counted. `/metrics` exports
+4 seconds; then it is dropped and counted. A redirect is not followed: it counts as a failure,
+so give the final URL. The journal names a failing webhook by its position in `hooks`
+(from 0), scheme and host only, since the rest of a URL often holds the receiver's secret. `/metrics` exports
 `tfps_hook_deliveries_total{url_index,result="delivered|failed|queue_full"}`. Where reading
 stopped is kept in `/var/lib/tfps/hooks.cursor`, saved only when every queued event has been
 delivered or given up on, so a restart never skips what was written meanwhile; events still
@@ -856,16 +927,31 @@ route {
 
 ### Security model
 
-HEP is unauthenticated: whoever can send to the listener can get an address blocked. So:
+Whoever can send HEP that the listener accepts can get an address blocked, or have one counted
+as a registered peer (which exempts it from the APIBAN feed). So:
 
-- it is **off** by default and listens on **loopback** by default; a non-loopback `listen`
-  is a startup `WARNING`;
+- it is **off** by default and listens on **loopback** by default;
+- **beyond loopback, `auth_key` is required.** If `listen` or any `allow_from` entry is not a
+  loopback address and `auth_key` is not set, the listener does not start: an `ALARM` says what
+  to set, SIP over TLS / WSS is not inspected, and the rest of the daemon runs on. A UDP source
+  address can be forged, so `allow_from` alone is not enough;
 - packets from a sender not in `allow_from` are dropped and counted;
 - `auth_key` makes every packet carry that shared secret (HEP chunk 14); an empty one is
   refused and the listener does not start;
 - `ignoreip` and the host's own addresses shield HEP verdicts exactly as they shield wire
   verdicts. **An upstream proxy or load balancer must be in `ignoreip`.** (A registered peer
   is not shielded from the perimeter's own evidence, on the wire or over HEP; see "Status".)
+
+**On loopback without a key, every local user and process is trusted.** The network cannot
+forge a loopback sender, but anything running on the host can send to the listener, whatever its
+privileges, and get an address blocked. Set `auth_key` wherever the sender supports it; without
+it, run such a listener only on a host whose users and services you trust.
+
+**`auth_key` is a shared password, sent in clear in every packet.** It stops a sender that
+cannot see the traffic. It does not stop one that can: whoever captures one packet has the key,
+and packets are not protected against replay beyond the timestamp check below. Across a network,
+carry HEP over a trusted or encrypted path (a private VLAN, a VPN). The listener
+does not accept the signed tokens that `--hep-auth-mode hmac` sends.
 
 **Transports.** By default only messages that arrived over **TCP** (which covers TLS, WS and
 WSS) are judged. OpenSIPS's `tracer` marks TLS with IP protocol 22 and WS / WSS with 50 in the
@@ -875,15 +961,14 @@ capture cannot see that UDP.
 
 **One-way evidence.** A TCP source address cannot be forged: the handshake completed. So
 `--no-enforce-one-way`, which exists because UDP sources can be, does not downgrade evidence
-that arrived over HEP with TCP transport — **when the HEP packet itself can be believed**: it
-came from a loopback address, which the network cannot forge, or it carried the configured
-`auth_key`. The transport is the sender's claim; from a non-loopback sender with no key, the
-claim proves nothing, and such evidence is treated like UDP. `--no-enforce-one-way` still
-applies to wire UDP and to HEP over UDP.
+that arrived over HEP with TCP transport. The transport is the sender's claim, and it is
+believed because every accepted sender is on loopback or carried the `auth_key`.
+`--no-enforce-one-way` still applies to wire UDP and to HEP over UDP.
 
-**Time.** Verdicts use the local receive time. A message whose HEP timestamp is more than
-5 seconds old is skipped as `stale`, so a replayed backlog cannot block for behaviour that is
-over.
+**Time.** Verdicts use the local receive time. Every message must carry its HEP timestamp
+(chunk 9, which OpenSIPS sends); one with none, or with one more than 5 seconds in the past
+**or the future**, is skipped as `stale`, so a replayed backlog cannot block for behaviour that
+is over. A sender on another host needs its clock synchronised (NTP).
 
 ### Counters and alarms
 
@@ -900,7 +985,7 @@ The periodic report has a `HEP:` line, and `tfps_ctl stats`, its `--json` form a
 | `hep_skipped_udp` / `hep_skipped_tcp` | a transport not in `transports` |
 | `hep_skipped_ipv6` | IPv6 (detection and enforcement are IPv4 only) |
 | `hep_skipped_proto` | not SIP (RTCP, logs, …), a compressed payload, or another transport |
-| `hep_stale` | captured more than 5 seconds before it arrived |
+| `hep_stale` | no timestamp, or one more than 5 seconds from the time it arrived, either way |
 | `hep_dropped` | the queue to the packet loop (4,096 messages or 16 MiB) was full |
 
 **Silence is an alarm, port by port.** With HEP on, if no message for a SIP port arrives for
@@ -977,7 +1062,7 @@ runs is printed as `reason=unrecorded`, because the daemon did not place it; one
 re-applies at startup (`reapply_manual_bans`) is printed as `reason=manual`.
 `tfps_ctl dropped` explains every source the way `tfps_ctl banned --why` does, manual bans
 included.
-Under another product's shared drop map there is no ring buffer, and the startup banner
+Under another product's shared drop map (`drop_map`) there is no ring buffer, and the startup banner
 says `dropped traffic : NOT observable` rather than reporting nothing.
 
 Silence is an alarm, not normality: TFPS complains when it stops seeing traffic, when there

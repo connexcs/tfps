@@ -120,20 +120,11 @@ pub struct Auth {
 ///
 /// A secret that a group or the world can read is not a secret, and one they can write
 /// can be replaced; a tool that accepts either lets the operator believe the stream is
-/// authenticated when another local user can sign into it. The contents are trimmed, as the receiver trims its
-/// own copy, so a trailing newline from an editor is not part of the key.
+/// authenticated when another local user can sign into it (see [`crate::secret_file`]).
+/// ASCII whitespace around the key is trimmed, as the receiver trims its own copy, so a
+/// trailing newline from an editor is not part of it; every other byte is kept as it is.
 pub fn read_secret(path: &Path) -> Result<Vec<u8>, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if meta.permissions().mode() & 0o077 != 0 {
-        return Err(format!(
-            "{}: the secret is accessible to other users (mode {:04o}); chmod 600 it",
-            path.display(),
-            meta.permissions().mode() & 0o7777
-        ));
-    }
-    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let key = String::from_utf8_lossy(&raw).trim().as_bytes().to_vec();
+    let key = crate::secret_file::read(path)?.trim_ascii().to_vec();
     if key.is_empty() {
         return Err(format!("{}: the secret file is empty", path.display()));
     }
@@ -997,6 +988,15 @@ mod tests {
             read_secret(&closed).unwrap(),
             b"s3cr3t",
             "trimmed, as the receiver trims its copy"
+        );
+
+        let binary = dir.join("binary.key");
+        std::fs::write(&binary, b"\xff\xfe\x80key\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_secret(&binary).unwrap(),
+            b"\xff\xfe\x80key",
+            "bytes that are not UTF-8 are kept, not collapsed into one replacement"
         );
 
         let empty = dir.join("empty.key");

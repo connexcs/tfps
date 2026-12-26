@@ -224,7 +224,13 @@ impl Backend for Demo {
     fn db_counts(&self) -> Result<DbCounts, String> {
         Err("not part of the demo".into())
     }
-    fn unban(&self, _: &[String], _: &str, _: Option<&str>) -> Result<UnbanOutcome, String> {
+    fn unban(
+        &self,
+        _: &[String],
+        _: &str,
+        _: Option<&str>,
+        _: Option<std::net::IpAddr>,
+    ) -> Result<UnbanOutcome, String> {
         Err("the demo is read-only".into())
     }
 }

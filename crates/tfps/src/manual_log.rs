@@ -25,7 +25,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,9 @@ use serde::{Deserialize, Serialize};
 pub const MAX_SOURCE: usize = 64;
 /// Longest `--reason`, in bytes.
 pub const MAX_REASON: usize = 256;
+/// Who a manual action from the command line is recorded as when `--source` is
+/// not given. An HTTP caller may not use it (`tfps::api`).
+pub const CLI_SOURCE: &str = "operator";
 
 /// File name prefix; the month and `.jsonl` follow.
 const PREFIX: &str = "manual_actions-";
@@ -65,6 +68,12 @@ pub struct ManualAction {
     pub reason: Option<String>,
     /// When a ban lapses, in Unix seconds; `None` for no expiry and for an unban.
     pub expires: Option<u32>,
+    /// The address the request came from, when it came over the HTTP API: set by
+    /// the server, never by the caller (behind a reverse proxy it is the proxy's).
+    /// Absent for the command line, whose lines keep their exact form, and in
+    /// records written before this field; an older reader ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_peer: Option<IpAddr>,
 }
 
 /// The file in the record directory `dir` holding actions taken at `ts`.
@@ -571,6 +580,7 @@ mod tests {
             source: "operator".into(),
             reason: None,
             expires: None,
+            http_peer: None,
         }
     }
 

@@ -88,7 +88,13 @@ impl Backend for FullMap {
     fn db_counts(&self) -> Result<DbCounts, String> {
         Err("not measured".into())
     }
-    fn unban(&self, _: &[String], _: &str, _: Option<&str>) -> Result<UnbanOutcome, String> {
+    fn unban(
+        &self,
+        _: &[String],
+        _: &str,
+        _: Option<&str>,
+        _: Option<std::net::IpAddr>,
+    ) -> Result<UnbanOutcome, String> {
         Err("not measured".into())
     }
 }

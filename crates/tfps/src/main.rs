@@ -31,10 +31,8 @@ use tfps_core::novelty::Timestamp;
 /// Where the APIBAN resume point is kept between runs.
 const APIBAN_ID_KEY: &str = "apiban_id";
 
-/// How long a feed address stays applied. APIBAN is a rolling list of hotspots, not a
-/// permanent verdict, and an address that left the feed a week ago has probably been
-/// cleaned up or reassigned.
-const APIBAN_RETENTION_SECS: u32 = 7 * 24 * 3600;
+/// How long a feed address stays applied.
+const APIBAN_RETENTION_SECS: u32 = apiban::RETENTION_SECS;
 
 /// A generous MTU: SIP over UDP rarely exceeds this, and what does gets fragmented.
 const BUF: usize = 65_536;
@@ -50,12 +48,16 @@ struct Args {
     verbose: bool,
     debug_unparsed: bool,
     xdp_obj: PathBuf,
-    shared_map: PathBuf,
+    /// `--drop-map`: another product's pinned drop map to enforce through. `None` uses
+    /// our own program, whatever is pinned.
+    shared_map: Option<PathBuf>,
     iface: Option<String>,
     block_ttl: u64,
     no_enforce: bool,
     /// Report one-way perimeter evidence but do not enforce it (spoofable source).
     no_enforce_one_way: bool,
+    /// Count a `403` to a credentialed `REGISTER` as a rejected credential.
+    auth_fail_on_403: bool,
     db: PathBuf,
     /// `manual_log_dir` from the configuration file.
     manual_log_dir: Option<PathBuf>,
@@ -99,13 +101,14 @@ impl Default for Args {
             verbose: false,
             debug_unparsed: false,
             xdp_obj: PathBuf::from(xdp::DEFAULT_OBJ),
-            shared_map: PathBuf::from(xdp::SIPVAULT_DROP_MAP),
+            shared_map: None,
             iface: None,
             // One hour. A perimeter block must undo itself, and a scanner that returns is
             // re-blocked on its first packet — the cost of being wrong is one hour.
             block_ttl: 3600,
             no_enforce: false,
             no_enforce_one_way: false,
+            auth_fail_on_403: false,
             db: PathBuf::from(store::DEFAULT_PATH),
             manual_log_dir: None,
             reapply_manual_bans: false,
@@ -144,11 +147,13 @@ USAGE: tfps [options]
       --debug-unparsed     show the start of payloads that failed to parse
       --iface eth0         XDP interface               (default: default route)
       --xdp-obj PATH       our BPF object              (default: /usr/local/lib/tfps/tfps_xdp.o)
-      --drop-map PATH      a drop map already pinned by another product
+      --drop-map PATH      enforce through a drop map another product pinned
+                           (default: our own XDP program)
       --block-ttl N        seconds a block lasts       (default: 3600, 0 = never expires)
       --no-enforce         observe only, do not load XDP
       --no-enforce-one-way report one-way evidence but do not block it
       --enforce-one-way    override a config that enabled one-way report-only
+      --auth-fail-on-403   count a 403 to a REGISTER with credentials as a failed login
       --enforce-behavioural enforce behavioural Block in XDP (requires --behavioural)
       --no-enforce-behavioural report-only behavioural verdicts (default)
       --db PATH            SQLite database             (default: /var/lib/tfps/tfps.db)
@@ -222,7 +227,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
             "-v" | "--verbose" => a.verbose = true,
             "--debug-unparsed" => a.debug_unparsed = true,
             "--xdp-obj" => a.xdp_obj = PathBuf::from(next("--xdp-obj")?),
-            "--drop-map" => a.shared_map = PathBuf::from(next("--drop-map")?),
+            "--drop-map" => a.shared_map = Some(PathBuf::from(next("--drop-map")?)),
             "--iface" => a.iface = Some(next("--iface")?),
             "--block-ttl" => {
                 a.block_ttl = next("--block-ttl")?.parse().map_err(|e| format!("{e}"))?;
@@ -230,6 +235,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
             "--no-enforce" => a.no_enforce = true,
             "--no-enforce-one-way" => a.no_enforce_one_way = true,
             "--enforce-one-way" => a.no_enforce_one_way = false,
+            "--auth-fail-on-403" => a.auth_fail_on_403 = true,
             "--db" => a.db = PathBuf::from(next("--db")?),
             "--no-db" => a.db = PathBuf::new(),
             // The key is a secret: accept config only, never argv (/proc/<pid>/cmdline and
@@ -318,7 +324,7 @@ fn apply_config(a: &mut Args, c: &config::Config) {
     a.reapply_manual_bans = c.reapply_manual_bans;
     a.hep = c.hep.clone();
     unless_given!("--xdp-obj", xdp_obj, c.xdp_obj.clone());
-    unless_given!("--drop-map", shared_map, c.drop_map.clone());
+    unless_given!("--drop-map", shared_map, c.drop_map.clone().map(Some));
 
     if !a.given.contains("--iface") && c.iface.is_some() {
         a.iface = c.iface.clone();
@@ -345,6 +351,9 @@ fn apply_config(a: &mut Args, c: &config::Config) {
     }
     if !a.given.contains("--no-enforce-one-way") && !a.given.contains("--enforce-one-way") {
         a.no_enforce_one_way = c.no_enforce_one_way;
+    }
+    if c.auth_fail_on_403 {
+        a.auth_fail_on_403 = true;
     }
 
     for (ip, pc) in &c.peers {
@@ -448,6 +457,7 @@ fn main() -> ExitCode {
 
     let plan = DialPlan::new(args.intl_prefixes.clone());
     let mut engine = Engine::new(plan, mode);
+    engine.set_auth_fail_on_403(args.auth_fail_on_403);
     if args.behavioural {
         engine = engine.with_behavioural();
     }
@@ -470,11 +480,22 @@ fn main() -> ExitCode {
     for id in &extra_scanners {
         engine.noise_filter.add_scanner(id);
     }
+    let mut refused_plans = 0usize;
     for (ip, plan) in &args.peer_plans {
-        engine.declare_dial_plan(*ip, plan.clone());
+        refused_plans += usize::from(!engine.declare_dial_plan(*ip, plan.clone()));
+    }
+    if refused_plans > 0 {
+        eprintln!(
+            "ALARM: {refused_plans} declared peers are over the limit of {} and use the default \
+             dial plan",
+            tfps_core::engine::MAX_DECLARED_PEERS
+        );
     }
     if !args.peer_plans.is_empty() {
-        say!("  declared plans    : {} peers", args.peer_plans.len());
+        say!(
+            "  declared plans    : {} peers",
+            args.peer_plans.len() - refused_plans
+        );
     }
     if let Some(path) = args.signatures.as_ref() {
         match std::fs::read_to_string(path) {
@@ -614,7 +635,7 @@ fn main() -> ExitCode {
             .or_else(xdp::default_interface)
             .unwrap_or_else(|| "eth0".to_string());
         match xdp::Enforcer::attach(
-            &args.shared_map,
+            args.shared_map.as_deref(),
             &args.xdp_obj,
             &iface,
             &args.ports,
@@ -734,28 +755,20 @@ fn main() -> ExitCode {
     let hep_rx = match args.hep.as_ref().filter(|h| h.enabled) {
         None => None,
         Some(h) => {
-            if !h.listen.ip().is_loopback() {
+            // Without a key this is refused below, not warned about.
+            if !h.listen.ip().is_loopback() && h.auth_key.is_some() {
                 eprintln!(
-                    "WARNING: the HEP listener is on {}, not loopback. Any sender in \
-                     `allow_from` can get an address blocked{}.",
-                    h.listen,
-                    if h.auth_key.is_some() {
-                        ""
-                    } else {
-                        "; set `auth_key` too"
-                    }
+                    "WARNING: the HEP listener is on {}, not loopback. `auth_key` travels in \
+                     clear in every packet: anyone who can read that traffic can get an \
+                     address blocked.",
+                    h.listen
                 );
             }
             if h.transports.is_empty() {
                 eprintln!("WARNING: HEP `transports` is empty: every mirrored message is skipped");
             }
-            // Fail closed: a listener weaker than its configuration claims is
-            // worse than none, and this one is announced loudly.
-            let started = match h.problem() {
-                Some(p) => Err(std::io::Error::other(p)),
-                None => tfps::hep::spawn(h, Arc::clone(&hep_counters)),
-            };
-            match started {
+            // Fails closed: an unsafe configuration is refused, and announced loudly.
+            match tfps::hep::spawn(h, Arc::clone(&hep_counters)) {
                 Ok((rx, addr)) => {
                     say!(
                         "  HEP input         : UDP {addr}, from {:?}, transports {:?}{}",
@@ -864,19 +877,6 @@ fn main() -> ExitCode {
     let mut buf = vec![0u8; BUF];
     let mut last_report = start.0;
     let mut seen_ports: BTreeMap<u16, u64> = BTreeMap::new();
-    // APIBAN on its own thread: HTTP never touches the packet path. It was the synchronous
-    // `rest_get()` per INVITE that capped the 2023 TFPS at ~26 calls/s.
-    let apiban_rx = args.apiban_key.as_ref().map(|k| {
-        // Resume where the last run stopped. Without this the whole feed is refetched on
-        // every restart — the module documents the resume, so not wiring it up would have
-        // been a promise kept only in a comment.
-        let resume = db.as_ref().and_then(|s| s.meta_get(APIBAN_ID_KEY));
-        match &resume {
-            Some(id) => say!("  APIBAN            : enabled, resuming from id {id}"),
-            None => say!("  APIBAN            : enabled, first sync (whole feed)"),
-        }
-        apiban::spawn(k.clone(), resume)
-    });
 
     // Load the known-good registered peers first, so the APIBAN restore below never blocks
     // one. This runs in prevention mode too — it is perimeter state, not behavioural.
@@ -904,16 +904,38 @@ fn main() -> ExitCode {
     // the feed cursor only moves forward, so without this the integration would come back
     // up protecting nothing — and would look perfectly healthy while doing it.
     let mut apiban_total = 0u64;
+    let resume = db.as_ref().and_then(|s| s.meta_get(APIBAN_ID_KEY));
+    let mut feed = apiban::Feed::new(resume.as_deref());
     if args.apiban_key.is_some() {
         if let (Some(s), Some(e)) = (db.as_ref(), enforcer.as_mut()) {
             match s.apiban_since(start.0.saturating_sub(APIBAN_RETENTION_SECS)) {
                 Ok(ips) => {
+                    let stored = feed.restore(ips, start.0);
+                    // The manual bans re-applied above: one that outlasts the feed's block
+                    // must not be cut down to it.
+                    let manual: std::collections::HashMap<Ipv4Addr, u64> = if args
+                        .reapply_manual_bans
+                    {
+                        let dir =
+                            tfps::manual_log::resolve_dir(args.manual_log_dir.as_deref(), &args.db);
+                        let (actions, _) = tfps::manual_log::read_all(&dir);
+                        tfps::manual_log::reapply_plan(&actions, start.0)
+                            .into_iter()
+                            .map(|r| (r.ip, r.ttl_secs))
+                            .collect()
+                    } else {
+                        Default::default()
+                    };
                     let (mut restored, mut failed) = (0u64, 0u64);
-                    for ip in ips {
+                    for (ip, left) in stored.ips {
+                        let left = u64::from(left);
+                        if manual.get(&ip).is_some_and(|ttl| *ttl == 0 || *ttl >= left) {
+                            continue;
+                        }
                         if ignoreip.exempt(ip).is_some() || engine.is_known_peer(ip, start) {
                             continue;
                         }
-                        match e.block(ip, u64::from(APIBAN_RETENTION_SECS)) {
+                        match e.block(ip, left) {
                             Ok(()) => {
                                 e.note_block(ip, "apiban", "restored");
                                 restored += 1;
@@ -927,14 +949,52 @@ fn main() -> ExitCode {
                     if restored > 0 {
                         say!("  APIBAN restored   : {restored} addresses from the last 7 days");
                     }
+                    if stored.refused > 0 {
+                        say!(
+                            "  APIBAN refused    : {} stored addresses are not public ones",
+                            stored.refused
+                        );
+                    }
                     if failed > 0 {
                         eprintln!("ALARM: {failed} APIBAN addresses could not be restored");
+                    }
+                    if stored.over > 0 {
+                        eprintln!(
+                            "ALARM: {} stored APIBAN addresses were not restored: the limit is {}",
+                            stored.over,
+                            apiban::MAX_HELD
+                        );
                     }
                 }
                 Err(err) => eprintln!("WARNING: could not restore the APIBAN list: {err}"),
             }
         }
     }
+    // APIBAN on its own thread: HTTP never touches the packet path. It was the synchronous
+    // `rest_get()` per INVITE that capped the 2023 TFPS at ~26 calls/s. After the restore,
+    // because what was restored counts against the feed's ceiling.
+    let apiban_rx = args.apiban_key.as_ref().and_then(|k| {
+        // Resume where the last run stopped. Without this the whole feed is refetched on
+        // every restart — the module documents the resume, so not wiring it up would have
+        // been a promise kept only in a comment.
+        if enforcer.is_none() {
+            say!("  APIBAN            : NOT fetched, there is no enforcement to apply it");
+        } else {
+            match resume.as_deref() {
+                Some(id) if apiban::valid_id(id) => {
+                    say!("  APIBAN            : enabled, resuming from id {id}");
+                }
+                Some(_) => {
+                    eprintln!("WARNING: the stored APIBAN resume point is not a number; ignored");
+                    say!("  APIBAN            : enabled, starting over (whole feed)");
+                }
+                None => say!("  APIBAN            : enabled, first sync (whole feed)"),
+            }
+        }
+        apiban::spawn(k.clone(), feed, enforcer.is_some())
+    });
+    // Feed addresses the database could not take yet.
+    let mut apiban_unsaved = std::collections::HashSet::new();
 
     let mut nothing_seen_warned = false;
     let mut db = db;
@@ -1137,19 +1197,21 @@ fn main() -> ExitCode {
             }
         }
 
-        // APIBAN batches, if any. Non-blocking: it only drains what has already arrived.
+        // An APIBAN batch, if any. Non-blocking, and one small batch per pass, so a large
+        // sync is spread between packets instead of holding them up.
         if let (Some(rx), Some(e)) = (apiban_rx.as_ref(), enforcer.as_mut()) {
-            while let Ok(batch) = rx.try_recv() {
-                // Persist the resume point before the addresses: refetching a batch is
-                // harmless, whereas losing the id means starting the feed over.
-                if let (Some(id), Some(s)) = (&batch.next_id, db.as_ref()) {
-                    if let Err(err) = s.meta_set(APIBAN_ID_KEY, id) {
-                        eprintln!("WARNING: could not persist the APIBAN resume point: {err}");
-                    }
-                }
+            if let Ok(batch) = rx.try_recv() {
+                // On disk before the map, the resume point in the same transaction as the
+                // addresses it stands for (`apiban::save` says why).
                 if let Some(s) = db.as_mut() {
-                    if let Err(err) = s.apiban_add(&batch.ips, t.0) {
-                        eprintln!("WARNING: could not persist the APIBAN batch: {err}");
+                    let saved = apiban::save(&mut apiban_unsaved, &batch, |ips, id| {
+                        s.apiban_save(ips, t.0, id.map(|id| (APIBAN_ID_KEY, id)))
+                    });
+                    if let Err(err) = saved {
+                        eprintln!(
+                            "WARNING: could not persist the APIBAN batch, it is retried with \
+                             the next one: {err}"
+                        );
                     }
                 }
                 // No expiry: the APIBAN list is curated, and re-applying it hourly
@@ -1173,7 +1235,7 @@ fn main() -> ExitCode {
                 // failure. A feed that condemns nothing while reporting a total is
                 // an integration that looks healthy and protects nothing. One line
                 // per batch, as the boot-time restore does: a missing or full map
-                // fails every address in a 5,000-entry batch the same way, and a
+                // fails every address in a batch the same way, and a
                 // burst that size would drown the alarms that matter more.
                 if let Some((first_ip, first_err)) = applied.failed.first() {
                     eprintln!(
@@ -1182,11 +1244,13 @@ fn main() -> ExitCode {
                         batch.ips.len()
                     );
                 }
-                if applied.blocked > 0 {
+                if applied.blocked > 0 || batch.refused > 0 {
                     apiban_total += applied.blocked;
                     say!(
-                        "APIBAN: {} addresses condemned (total {apiban_total})",
-                        applied.blocked
+                        "APIBAN: {} addresses condemned (total {apiban_total}), {} refused as \
+                         not public",
+                        applied.blocked,
+                        batch.refused
                     );
                 }
             }
@@ -1791,6 +1855,7 @@ fn counter_line(s: &tfps_core::engine::Stats, hep: Option<hep_forward::Counters>
         ("known_dropped", s.known_peers_dropped),
         ("pairs_dropped", s.pairs_dropped),
         ("peers_dropped", s.peers_dropped),
+        ("peers_evicted", s.peers_evicted),
     ]
     .iter()
     .map(|(k, v)| format!("{k}={v}"))
@@ -1961,6 +2026,22 @@ mod tests {
         c.given.insert("--no-enforce-one-way".into());
         apply_config(&mut c, &serde_json::from_str("{}").expect("parses"));
         assert!(c.no_enforce_one_way);
+    }
+
+    /// Another product's drop map is used only when the operator names it.
+    #[test]
+    fn a_shared_drop_map_is_opt_in() {
+        let file: config::Config =
+            serde_json::from_str(r#"{"drop_map": "/sys/fs/bpf/x"}"#).expect("parses");
+        let mut a = Args::default();
+        assert_eq!(a.shared_map, None, "no default path");
+        apply_config(&mut a, &serde_json::from_str("{}").expect("parses"));
+        assert_eq!(a.shared_map, None);
+        apply_config(&mut a, &file);
+        assert_eq!(a.shared_map, Some(PathBuf::from("/sys/fs/bpf/x")));
+        let mut b = args(&["--drop-map", "/sys/fs/bpf/y"]).expect("parses");
+        apply_config(&mut b, &file);
+        assert_eq!(b.shared_map, Some(PathBuf::from("/sys/fs/bpf/y")));
     }
 
     #[test]

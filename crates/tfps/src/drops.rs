@@ -555,6 +555,11 @@ impl Ledger {
 ///
 /// A source this process did not block — one placed by hand with `tfps_ctl ban` — is
 /// printed as `unrecorded` rather than given a reason it never had.
+///
+/// The request is the sender's own text, so `"` and `\` in it are escaped with a `\`:
+/// otherwise it could close the quotes and add `key=value` fields of its own to the line.
+/// Only here, where it is quoted; `last_line` is stored as it came, and each reader of it
+/// (JSON, the last column of a table) does its own quoting.
 pub fn drop_line(ev: &DropEvent, s: &DropSummary) -> String {
     let (kind, detail) = s
         .reason
@@ -568,7 +573,7 @@ pub fn drop_line(ev: &DropEvent, s: &DropSummary) -> String {
         ev.dport,
         s.drops,
         ev.len,
-        ev.request_line()
+        ev.request_line().replace('\\', "\\\\").replace('"', "\\\"")
     )
 }
 
@@ -933,6 +938,24 @@ mod tests {
             line,
             "DROPPED peer=203.0.113.5 reason=scanner detail=sipvicious proto=udp port=5060 \
              drops=42 len=300 request=\"OPTIONS sip:100@203.0.113.9 SIP/2.0\""
+        );
+    }
+
+    #[test]
+    fn a_quoted_request_cannot_add_fields_to_the_dropped_line() {
+        let mut l = Ledger::new();
+        let mut e = ev(10, A, 1);
+        e.preview = b"OPTIONS sip:a\" reason=manual x=\\\" SIP/2.0\r\n".to_vec();
+        l.record(&e);
+        let s = l.summary(A).unwrap();
+        let line = drop_line(&e, s);
+        assert!(
+            line.ends_with(r#" request="OPTIONS sip:a\" reason=manual x=\\\" SIP/2.0""#),
+            "{line}"
+        );
+        assert_eq!(
+            s.last_line, r#"OPTIONS sip:a" reason=manual x=\" SIP/2.0"#,
+            "stored as it came: the JSON and table readers quote it themselves"
         );
     }
 
