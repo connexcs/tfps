@@ -1,6 +1,6 @@
 [Unit]
 Description=TFPS - optional JSON API and Prometheus metrics (tfps_ctl serve)
-Documentation=https://github.com/sippulse/tfps#json-api
+Documentation=https://github.com/connexcs/tfps#json-api
 After=tfps.service
 
 # Installed but not enabled. It serves nothing until /etc/tfps/config.json has

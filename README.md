@@ -32,7 +32,7 @@ attacks the logs never record. As a side effect the banned traffic vanishes from
 ## Install
 
 ```sh
-curl -fsSL https://tfps.co/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/connexcs/tfps/master/docs/install.sh | sh
 ```
 
 Linux x86_64, kernel 5.15 or newer with BTF, systemd. That is the whole install; it asks for
@@ -517,7 +517,7 @@ BTF.
 On the target machine:
 
 ```sh
-curl -fsSL https://tfps.co/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/connexcs/tfps/master/docs/install.sh | sh
 ```
 
 Idempotent: run it again to upgrade, and it never overwrites `/etc/tfps/config.json`. From

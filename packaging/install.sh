@@ -2,23 +2,28 @@
 # Installs or upgrades TFPS on the machine it runs on.
 #
 #   One line, on the target, as root or with sudo:
-#       curl -fsSL https://tfps.co/install.sh | sh
+#       curl -fsSL https://raw.githubusercontent.com/connexcs/tfps/master/docs/install.sh | sh
 #
 #   From a checkout (builds the binaries first if they are not there):
 #       sudo ./packaging/install.sh
 #
 # Where the binaries come from, in order:
 #   1. TFPS_TARBALL=<file or URL>   a release tarball you already have (air-gapped hosts,
-#                                   or a build from another machine)
-#   2. a checkout                   when run from inside the repository
+#                                   or a build from another machine). A URL must be https
+#                                   and needs a checksum: TFPS_SHA256, or <URL>.sha256
+#   2. a checkout                   when this file is run from one (never because the
+#                                   current directory looks like one)
 #   3. the GitHub release           TFPS_VERSION=latest (default) or a tag such as v0.3.1
-#   4. the source                   built here, only when the host can afford it
+#   4. the source (master)          only when there is no release, TFPS_ALLOW_SOURCE=1 is
+#                                   set and the host can afford it
+#
+# TFPS_SHA256=<64 hex digits> is checked against the tarball in cases 1 and 3.
 #
 # Everything is idempotent: run it again to upgrade. /etc/tfps/config.json is written
 # only when absent and is never overwritten. INSTALL.md has the long version.
 set -eu
 
-REPO="sippulse/tfps"
+REPO="connexcs/tfps"
 VERSION="${TFPS_VERSION:-latest}"
 ASSET="tfps-x86_64-linux-musl"
 MUSL_TARGET="x86_64-unknown-linux-musl"
@@ -42,7 +47,7 @@ trap 'rm -rf "$TMP"' EXIT INT TERM
 [ "$(uname -s)" = Linux ] || die "TFPS runs on Linux only"
 [ "$(uname -m)" = x86_64 ] || die "the prebuilt binaries are x86_64; on $(uname -m) build from source (INSTALL.md)"
 if [ "$(id -u)" -ne 0 ]; then
-    die "run as root:  curl -fsSL https://tfps.co/install.sh | sudo sh"
+    die "run as root:  curl -fsSL https://raw.githubusercontent.com/connexcs/tfps/master/docs/install.sh | sudo sh"
 fi
 have curl || die "curl is required"
 have systemctl && [ -d /run/systemd/system ] || die "systemd is required (the service is a systemd unit)"
@@ -102,10 +107,104 @@ fi
 # tfps_ctl, and $ORIGIN says where they came from, for the summary line.
 SRC=""; BIN=""; ORIGIN=""
 
+read_sha256() {
+    # $1: a checksum file (`<hex>  <name>`, or the bare hex). Prints the hex, lower case.
+    sum=$(head -n 1 "$1" | cut -d' ' -f1 | tr -d '\r' | tr A-F a-f)
+    is_sha256 "$sum" || die "the downloaded checksum file has no SHA-256 in it"
+    printf '%s' "$sum"
+}
+is_sha256() {
+    [ "${#1}" -eq 64 ] || return 1
+    case "$1" in *[!0-9a-f]*) return 1 ;; esac
+}
+verify_sha256() {
+    # $1: file, $2: expected digest in lower-case hex.
+    got=$(sha256sum "$1" | cut -d' ' -f1)
+    [ "$got" = "$2" ] || die "checksum mismatch on ${1##*/}: expected $2, got $got"
+}
+WANT_SHA256=$(printf '%s' "${TFPS_SHA256:-}" | tr A-F a-f)
+[ -z "$WANT_SHA256" ] || is_sha256 "$WANT_SHA256" || die "TFPS_SHA256 must be 64 hexadecimal digits"
+case "$VERSION" in
+    *[!A-Za-z0-9._-]*|.*|-*) die "TFPS_VERSION is not a release tag: $VERSION" ;;
+esac
+
+find_checkout() {
+    # Prints the top of the checkout this very file is part of, or nothing. Only the
+    # script's own path counts: piped into sh, or downloaded by the one-liner, it is not
+    # <top>/packaging/install.sh, and the current directory is never consulted.
+    # Piped into sh, $0 is a bare name such as "sh", which a file of that name in the
+    # current directory must not be able to answer for.
+    case "${0##*/}" in install.sh) ;; *) return 0 ;; esac
+    [ -f "$0" ] && [ ! -L "$0" ] || return 0
+    self=$(readlink -f -- "$0") || return 0
+    case "$self" in */packaging/install.sh) ;; *) return 0 ;; esac
+    top=${self%/packaging/install.sh}
+    if [ -f "$top/Cargo.toml" ] && [ -f "$top/ebpf/tfps_xdp.c" ] && [ -f "$top/packaging/tfps.service" ]; then
+        printf '%s' "$top"
+    fi
+}
+require_trusted_checkout() {
+    # $1: top of the checkout. What is installed as root from it must not have been
+    # writable by anyone but root and the user who ran sudo.
+    rel="$1/target/$MUSL_TARGET/release"
+    for p in "$1" "$1/Cargo.toml" "$1/ebpf" "$1/ebpf/tfps_xdp.c" "$1/packaging" "$1"/packaging/* \
+        "$1/target" "$1/target/$MUSL_TARGET" "$rel" "$rel/tfps" "$rel/tfps_ctl"; do
+        [ -e "$p" ] || continue
+        owner=$(stat -L -c %u -- "$p") || die "cannot check who owns $p"
+        [ "$owner" = 0 ] || [ "$owner" = "${SUDO_UID:-0}" ] \
+            || die "$p belongs to uid $owner, not to root or to the user running this; refusing to install from it"
+        [ -z "$(find -L "$p" -prune \( -perm -020 -o -perm -002 \))" ] \
+            || die "$p is writable by its group or by everyone; refusing to install from it.
+           If you trust what is in the checkout:  chmod -R go-w '$1'"
+    done
+    # The same for everything beneath it: a build from this checkout runs its build
+    # scripts as root, so any file in the tree counts, not only the ones named above.
+    bad=$(find "$1" ! -type l \( \( ! -user 0 ! -user "${SUDO_UID:-0}" \) -o -perm -020 -o -perm -002 \) -print -quit) \
+        || die "cannot check the files in $1"
+    [ -z "$bad" ] || die "$bad is writable by its group or by everyone, or belongs to another user; refusing to install from this checkout.
+           If you trust what is in the checkout:  chmod -R go-w '$1'"
+    # A link is followed by the build, so what it points at must be inside the checkout,
+    # where the scan above has already looked at it.
+    real=$(readlink -f -- "$1") || die "cannot resolve $1"
+    find "$1" -type l -print > "$TMP/links" || die "cannot check the links in $1"
+    while IFS= read -r l; do
+        t=$(readlink -f -- "$l") || die "cannot resolve the link $l"
+        case "$t" in
+            "$real"/*) ;;
+            *) die "$l is a link to $t, outside the checkout; refusing to install from this checkout" ;;
+        esac
+    done < "$TMP/links"
+    # Whoever can write a directory above the checkout can swap the checkout itself.
+    # A sticky directory such as /tmp only lets an owner rename, so it passes.
+    d=$(dirname -- "$real")
+    while :; do
+        owner=$(stat -c %u -- "$d") || die "cannot check who owns $d"
+        [ "$owner" = 0 ] || [ "$owner" = "${SUDO_UID:-0}" ] \
+            || die "$d, above the checkout, belongs to uid $owner; refusing to install from $1"
+        [ -z "$(find "$d" -prune \( -perm -020 -o -perm -002 \) ! -perm -1000)" ] \
+            || die "$d, above the checkout, is writable by its group or by everyone; refusing to install from $1"
+        [ "$d" = / ] && break
+        d=$(dirname -- "$d")
+    done
+}
+
 unpack_tarball() {
     # $1: tarball path. Layout: tfps-x86_64-linux-musl/{tfps,tfps_ctl,ebpf/,packaging/}
     mkdir -p "$TMP/rel"
-    tar -xzf "$1" -C "$TMP/rel"
+    # Only plain files and directories, under relative paths. A link in the archive
+    # would have what follows read, and install as root, a file from outside it, and
+    # unpacking through one could write outside $TMP. Checked on the listing, before
+    # anything is unpacked, and again on what was unpacked.
+    tar -tvzf "$1" > "$TMP/listing" || die "could not read the tarball"
+    awk '{ c = substr($0, 1, 1); if (c != "-" && c != "d") bad = 1 } END { exit bad }' "$TMP/listing" \
+        || die "the tarball contains a link or a special file; refusing it"
+    tar -tzf "$1" > "$TMP/names" || die "could not read the tarball"
+    if grep -Eq '^/|(^|/)\.\.(/|$)' "$TMP/names"; then
+        die "the tarball contains a path that leaves it; refusing it"
+    fi
+    tar -xzf "$1" -C "$TMP/rel" || die "could not unpack the tarball"
+    odd=$(find "$TMP/rel" ! -type f ! -type d -print -quit) || die "could not check the tarball"
+    [ -z "$odd" ] || die "the tarball contains ${odd#"$TMP/rel/"}, which is neither a file nor a directory; refusing it"
     SRC="$TMP/rel/$ASSET"
     BIN="$SRC"
     [ -x "$BIN/tfps" ] && [ -x "$BIN/tfps_ctl" ] && [ -f "$SRC/ebpf/tfps_xdp.c" ] \
@@ -113,17 +212,26 @@ unpack_tarball() {
 }
 
 fetch_release() {
-    # Returns 1 quietly when there is no such release; the caller decides what next.
+    # Returns 1 quietly when there is no such release, which only a 404 says; the caller
+    # decides what next. Any other failure stops here: a network problem must not turn
+    # into a different way of installing. (`set -e` is off in here, as the caller tests us.)
     if [ "$VERSION" = latest ]; then
         base="https://github.com/$REPO/releases/latest/download"
     else
         base="https://github.com/$REPO/releases/download/$VERSION"
     fi
-    curl -fsSL -o "$TMP/$ASSET.tar.gz" "$base/$ASSET.tar.gz" 2>/dev/null || return 1
-    curl -fsSL -o "$TMP/$ASSET.tar.gz.sha256" "$base/$ASSET.tar.gz.sha256" \
-        || die "the release has a tarball but no checksum; refusing to install unverified binaries"
-    ( cd "$TMP" && sha256sum -c --quiet "$ASSET.tar.gz.sha256" ) \
-        || die "checksum mismatch on $ASSET.tar.gz"
+    code=$(curl -sSL --proto '=https' -o "$TMP/$ASSET.tar.gz" -w '%{http_code}' "$base/$ASSET.tar.gz") \
+        || die "could not download $base/$ASSET.tar.gz; TFPS was not installed"
+    case "$code" in
+        200) ;;
+        404) return 1 ;;
+        *) die "HTTP $code from $base/$ASSET.tar.gz; TFPS was not installed" ;;
+    esac
+    curl -fsSL --proto '=https' -o "$TMP/$ASSET.tar.gz.sha256" "$base/$ASSET.tar.gz.sha256" \
+        || die "could not download the release's checksum; refusing to install unverified binaries"
+    sum=$(read_sha256 "$TMP/$ASSET.tar.gz.sha256") || exit 1
+    verify_sha256 "$TMP/$ASSET.tar.gz" "$sum"
+    [ -z "$WANT_SHA256" ] || verify_sha256 "$TMP/$ASSET.tar.gz" "$WANT_SHA256"
     unpack_tarball "$TMP/$ASSET.tar.gz"
     ORIGIN="release $VERSION"
 }
@@ -158,31 +266,48 @@ build_from_source() {
     BIN="$1/target/$MUSL_TARGET/release"
 }
 
+CHECKOUT=$(find_checkout)
 if [ -n "${TFPS_TARBALL:-}" ]; then
     case "$TFPS_TARBALL" in
-        http://*|https://*)
-            curl -fsSL -o "$TMP/$ASSET.tar.gz" "$TFPS_TARBALL" || die "could not download $TFPS_TARBALL"
-            unpack_tarball "$TMP/$ASSET.tar.gz" ;;
+        https://*)
+            curl -fsSL --proto '=https' -o "$TMP/$ASSET.tar.gz" "$TFPS_TARBALL" \
+                || die "could not download $TFPS_TARBALL"
+            if [ -z "$WANT_SHA256" ]; then
+                curl -fsSL --proto '=https' -o "$TMP/$ASSET.tar.gz.sha256" "$TFPS_TARBALL.sha256" \
+                    || die "no checksum for $TFPS_TARBALL: set TFPS_SHA256, or publish $TFPS_TARBALL.sha256"
+                WANT_SHA256=$(read_sha256 "$TMP/$ASSET.tar.gz.sha256")
+            fi ;;
+        *://*)
+            die "TFPS_TARBALL must be an https:// URL or a file: $TFPS_TARBALL" ;;
         *)
             [ -f "$TFPS_TARBALL" ] || die "no such file: $TFPS_TARBALL"
-            unpack_tarball "$TFPS_TARBALL" ;;
+            # Copied first, so that what is verified is what is unpacked.
+            cp "$TFPS_TARBALL" "$TMP/$ASSET.tar.gz" ;;
     esac
+    [ -z "$WANT_SHA256" ] || verify_sha256 "$TMP/$ASSET.tar.gz" "$WANT_SHA256"
+    unpack_tarball "$TMP/$ASSET.tar.gz"
     ORIGIN="tarball $TFPS_TARBALL"
-elif [ -f Cargo.toml ] && [ -f ebpf/tfps_xdp.c ] && [ -f packaging/tfps.service ]; then
-    if [ -x "target/$MUSL_TARGET/release/tfps" ] && [ -x "target/$MUSL_TARGET/release/tfps_ctl" ]; then
-        SRC=$(pwd); BIN="$SRC/target/$MUSL_TARGET/release"
+elif [ -n "$CHECKOUT" ]; then
+    require_trusted_checkout "$CHECKOUT"
+    if [ -x "$CHECKOUT/target/$MUSL_TARGET/release/tfps" ] \
+        && [ -x "$CHECKOUT/target/$MUSL_TARGET/release/tfps_ctl" ]; then
+        SRC="$CHECKOUT"; BIN="$SRC/target/$MUSL_TARGET/release"
     else
-        build_from_source "$(pwd)"
+        build_from_source "$CHECKOUT"
     fi
-    ORIGIN="checkout $(git rev-parse --short HEAD 2>/dev/null || echo '(not a git checkout)')"
+    ORIGIN="checkout $(git -C "$CHECKOUT" rev-parse --short HEAD 2>/dev/null || echo '(not a git checkout)')"
 elif fetch_release; then
     :
 else
     if [ "$VERSION" != latest ]; then
         die "no release named $VERSION has a $ASSET.tar.gz asset"
     fi
-    say "no release with prebuilt binaries yet; building from source"
-    curl -fsSL -o "$TMP/src.tar.gz" "https://github.com/$REPO/archive/refs/heads/master.tar.gz" \
+    if [ "${TFPS_ALLOW_SOURCE:-0}" != 1 ]; then
+        die "$REPO has no release with prebuilt binaries. To build the tip of master
+           here instead (unreleased code, with no checksum), set TFPS_ALLOW_SOURCE=1."
+    fi
+    say "no release with prebuilt binaries; building master from source (TFPS_ALLOW_SOURCE=1)"
+    curl -fsSL --proto '=https' -o "$TMP/src.tar.gz" "https://github.com/$REPO/archive/refs/heads/master.tar.gz" \
         || die "could not download the source"
     mkdir -p "$TMP/src" && tar -xzf "$TMP/src.tar.gz" -C "$TMP/src" --strip-components=1
     build_from_source "$TMP/src"
