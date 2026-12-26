@@ -20,6 +20,7 @@
 //!   "behavioural": false,
 //!   "enforce_behavioural": false,
 //!   "no_enforce_one_way": false,
+//!   "auth_fail_on_403": false,
 //!   "apiban_key": "...",
 //!   "learn_days": 30,
 //!   "block_ttl": 3600,
@@ -110,6 +111,12 @@ pub struct Config {
     /// keep enforcing. Off by default: the current product blocks one-way evidence.
     #[serde(default)]
     pub no_enforce_one_way: bool,
+    /// Count a `403` answering a `REGISTER` that carried a credential as a rejected
+    /// credential, like a `401`/`407`. Off by default: turn it on only when the
+    /// softswitch refuses a wrong password with `403`, and never answers `403` to a
+    /// correct one (a disabled account, an address restriction).
+    #[serde(default)]
+    pub auth_fail_on_403: bool,
     pub apiban_key: Option<String>,
     pub learn_days: Option<u32>,
     pub block_ttl: Option<u64>,

@@ -97,7 +97,7 @@ pub enum Decision {
     ///
     /// This is the on-the-wire equivalent of what `fail2ban` reads out of a log file, and
     /// it is evidence rather than inference: the request carried a credential and the
-    /// softswitch answered `401`/`407` anyway.
+    /// softswitch answered `401`/`407` (or, with `auth_fail_on_403`, a `REGISTER` answered `403`) anyway.
     AuthFailure { failures: u32 },
     /// Too many **authenticated** attempts in a short window, with no response ever seen.
     /// The volume backstop for softswitches that never answer — see
@@ -138,8 +138,8 @@ pub struct Stats {
     /// Authenticated attempts observed — a credential was presented.
     pub auth_attempts: u64,
     /// **Rejected** credentials observed: a request that carried `Authorization` and was
-    /// answered `401`/`407`. The number that matters, and it can only rise on a softswitch
-    /// that actually answers.
+    /// answered `401`/`407`, or, with `auth_fail_on_403`, a `REGISTER` that did and was answered `403`. The number that
+    /// matters, and it can only rise on a softswitch that actually answers.
     pub auth_failures: u64,
     /// Credentials **accepted** — a `2xx` to an authenticated request. Reported because a
     /// deployment where this stays at zero while `auth_att` climbs is one where the failure
@@ -179,13 +179,39 @@ pub struct Stats {
     /// Pairs refused by the memory ceiling. **Non-zero is a symptom of an A-number
     /// rotation attack** — and it must show up in the report, not vanish silently.
     pub pairs_dropped: u64,
-    /// Peers refused by the ceiling.
+    /// Restored peers refused by the ceiling. A peer seen on the wire is never refused:
+    /// others are evicted to make room for it.
     pub peers_dropped: u64,
+    /// Peers evicted to make room at the ceiling. Non-zero means more sources than the table
+    /// holds — a spoofed-source flood, or a deployment that has outgrown the ceiling.
+    pub peers_evicted: u64,
 }
 
-/// Ceiling of distinct peers. A peer is the source IP, which is not forgeable from the
-/// observation point — so this ceiling is far looser than the pair one.
+/// Ceiling of distinct peers. A peer is the source IP, and over UDP that **can be spoofed**,
+/// so anyone can fill the table. Reaching the ceiling therefore evicts the peers with the
+/// least to lose (`Engine::evict_peers`) instead of refusing new ones: refusing would switch
+/// the stateful rules off for every source not already in the table.
 const MAX_PEERS: usize = 10_000;
+
+/// How many peers one eviction removes. Finding them reads the whole table, so the cost is
+/// spread over this many insertions — about sixteen entries read per new peer.
+const PEER_EVICT_BATCH: usize = MAX_PEERS / 16;
+
+/// Ceiling of peers with a declared dial plan. They are never evicted, so without a limit
+/// they could fill the table and leave no room for any other source. The other half always
+/// stays available.
+pub const MAX_DECLARED_PEERS: usize = MAX_PEERS / 2;
+
+/// Extra idle time granted to a peer seen more than once, with a rejected credential, or
+/// waiting for the answer to a request, so that a flood of one-packet spoofed sources
+/// displaces itself and not the peers with counters running. It is the longest perimeter
+/// window: a peer idle for longer has no live counter to protect.
+const REPEAT_PEER_CREDIT_SECS: u32 = AUTH_FAILURE_WINDOW_SECS;
+
+/// Extra idle time granted to a peer with a learned behavioural baseline, which takes days to
+/// rebuild. Not granted when such peers fill more than half of the room declared peers leave:
+/// spoofed INVITEs create baselines too, and must not be able to claim all of it.
+const LEARNED_PEER_CREDIT_SECS: u32 = 7 * 24 * 3600;
 
 /// REGISTER attempts from one source, with **no successful registration**, that mark it a
 /// registration scanner — enumerating extensions without ever logging in. Counted as the
@@ -253,6 +279,15 @@ struct PeerState {
     /// The durable state changed since the last checkpoint. Checkpoints write only dirty
     /// sources, so a quiet installation does not rewrite every peer on every interval.
     dirty: bool,
+    /// Instant of the last request that used this state; zero for a restored peer not heard
+    /// from yet. Orders eviction.
+    last_seen: u32,
+    /// More than one request has used this state, or a credential was rejected: there is
+    /// history here that eviction would lose.
+    history: bool,
+    /// The operator declared this peer's dial plan. Never evicted: that is configuration, and
+    /// nothing would bring it back before a restart.
+    declared: bool,
 }
 
 /// How many authenticated transactions per peer can be awaiting a response.
@@ -328,6 +363,13 @@ impl PendingAuth {
         let entry = self.entries.remove(i);
         Some((entry.aor, entry.novel))
     }
+
+    /// Is any transaction still waiting for an answer that could be matched?
+    fn is_waiting(&self, now: u32) -> bool {
+        self.entries
+            .iter()
+            .any(|e| now.saturating_sub(e.at) < PENDING_TTL_SECS)
+    }
 }
 
 /// One international INVITE, as the decision function sees it: the dialling format, the
@@ -368,6 +410,14 @@ pub struct Engine {
     /// exactly the over-engineering this product is meant to avoid. When off, INVITEs are
     /// still seen and the perimeter still enforces; the fraud path simply does not run.
     behavioural: bool,
+    /// A `403` to a credentialed `REGISTER` is a rejected credential. See
+    /// [`set_auth_fail_on_403`](Self::set_auth_fail_on_403).
+    auth_fail_on_403: bool,
+    /// Instant of the first request that needed peer state. Restored peers count as seen
+    /// then, so a restart does not make every known source the first to be evicted.
+    started: Option<u32>,
+    /// How many of `peers` are declared, against `MAX_DECLARED_PEERS`.
+    declared_peers: usize,
     pub noise_filter: NoiseFilter,
     pub stats: Stats,
 }
@@ -383,6 +433,9 @@ impl Engine {
             home_countries: std::collections::HashSet::new(),
             known_peers: std::collections::HashMap::new(),
             behavioural: false,
+            auth_fail_on_403: false,
+            started: None,
+            declared_peers: 0,
             noise_filter: NoiseFilter::new(),
             stats: Stats::default(),
         }
@@ -394,14 +447,106 @@ impl Engine {
         self
     }
 
+    /// Counts a `403` answering a credentialed `REGISTER` as a rejected credential.
+    ///
+    /// Off by default. Some softswitches refuse a wrong password this way, and there it
+    /// closes a blind spot. Others answer `403` to a *correct* credential for policy
+    /// reasons (a disabled account, an address restriction), and there it would block a
+    /// customer's phone for retrying. The operator knows which softswitch this is.
+    pub fn set_auth_fail_on_403(&mut self, on: bool) {
+        self.auth_fail_on_403 = on;
+    }
+
     pub fn behavioural_enabled(&self) -> bool {
         self.behavioural
     }
 
     /// Declares a peer's dial plan. See `SPEC.md` §4: declaring beats learning because it
     /// holds on the very first call instead of waiting for convergence.
-    pub fn declare_dial_plan(&mut self, peer: Ipv4Addr, plan: DialPlan) {
-        self.peers.entry(peer).or_default().dial_plan = plan;
+    ///
+    /// Returns `false`, leaving the peer on the default plan, once `MAX_DECLARED_PEERS` other
+    /// peers are declared. The caller has to say so: it is configuration not being applied.
+    #[must_use]
+    pub fn declare_dial_plan(&mut self, peer: Ipv4Addr, plan: DialPlan) -> bool {
+        if !self.peers.get(&peer).is_some_and(|st| st.declared) {
+            if self.declared_peers >= MAX_DECLARED_PEERS {
+                return false;
+            }
+            if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&peer) {
+                self.evict_peers(self.started.unwrap_or(0));
+            }
+            self.declared_peers += 1;
+        }
+        let st = self.peers.entry(peer).or_default();
+        st.dial_plan = plan;
+        st.declared = true;
+        true
+    }
+
+    /// Makes sure `peer` has state and marks it as seen now. At the ceiling this evicts,
+    /// which always makes room because declared peers are limited to half the table. Call it
+    /// once per request.
+    fn admit_peer(&mut self, peer: Ipv4Addr, now: u32) {
+        self.started.get_or_insert(now);
+        if let Some(st) = self.peers.get_mut(&peer) {
+            st.last_seen = now;
+            st.history = true;
+            return;
+        }
+        if self.peers.len() >= MAX_PEERS {
+            self.evict_peers(now);
+        }
+        self.peers.insert(
+            peer,
+            PeerState {
+                dial_plan: self.default_plan.clone(),
+                anomaly: SourceAnomaly::new(&self.params),
+                last_seen: now,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Removes the `PEER_EVICT_BATCH` least recently seen peers, after the credits above.
+    ///
+    /// A peer waiting for an answer has the same credit as one with history, and only until
+    /// the transaction expires. It is a credit and not an exemption, so when every peer is
+    /// waiting the oldest go and the table stays bounded.
+    fn evict_peers(&mut self, now: u32) {
+        let learned = |st: &PeerState| st.anomaly.distinct_countries() > 0;
+        let n_learned = self
+            .peers
+            .values()
+            .filter(|st| !st.declared && learned(st))
+            .count();
+        let protect_learned = n_learned <= (MAX_PEERS - self.declared_peers) / 2;
+        let started = self.started.unwrap_or(0);
+        let mut order: Vec<(u32, Ipv4Addr)> = self
+            .peers
+            .iter()
+            .filter(|(_, st)| !st.declared)
+            .map(|(ip, st)| {
+                let credit = if protect_learned && learned(st) {
+                    LEARNED_PEER_CREDIT_SECS
+                } else if st.history
+                    || st.pending.is_waiting(now)
+                    || st.pending_intl.is_waiting(now)
+                {
+                    REPEAT_PEER_CREDIT_SECS
+                } else {
+                    0
+                };
+                (st.last_seen.max(started).saturating_add(credit), *ip)
+            })
+            .collect();
+        if order.len() > PEER_EVICT_BATCH {
+            order.select_nth_unstable(PEER_EVICT_BATCH);
+            order.truncate(PEER_EVICT_BATCH);
+        }
+        for (_, ip) in &order {
+            self.peers.remove(ip);
+        }
+        self.stats.peers_evicted += order.len() as u64;
     }
 
     pub fn mode(&self) -> Mode {
@@ -557,6 +702,7 @@ impl Engine {
     /// Restores a source's detector state. Honours the peer ceiling.
     pub fn import_anomaly(&mut self, r: PeerAnomalyRecord) {
         if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&r.peer) {
+            self.stats.peers_dropped += 1;
             return;
         }
         let plan = self.default_plan.clone();
@@ -652,7 +798,9 @@ impl Engine {
         }
         // Provisional responses (1xx) are not outcomes — the final one comes later.
         let provisional = (100..200).contains(&r.status);
-        let Some(key) = sip::transaction_key(r.via_branch(), r.call_id, r.cseq) else {
+        let Some(key) =
+            sip::transaction_key(r.via_branch(), r.call_id.as_deref(), r.cseq.as_deref())
+        else {
             return Decision::OutOfScope("SIP response");
         };
         let Some(st) = self.peers.get_mut(&peer) else {
@@ -687,6 +835,7 @@ impl Engine {
         if was_auth {
             let is_register = r
                 .cseq
+                .as_deref()
                 .is_some_and(|c| c.to_ascii_uppercase().contains("REGISTER"));
             if r.is_success() {
                 self.stats.auth_ok += 1;
@@ -712,8 +861,16 @@ impl Engine {
                             self.stats.known_peers_dropped.saturating_add(1);
                     }
                 }
-            } else if r.is_digest_challenge() {
+            } else if r.is_digest_challenge()
+                || (self.auth_fail_on_403 && r.status == 403 && aor.is_some())
+            {
+                // Some softswitches answer a wrong password with `403` instead of a new
+                // challenge; the operator says so with `auth_fail_on_403`. Only for a
+                // REGISTER — `aor` is recorded for nothing else: a
+                // `403` to an INVITE says the call is not allowed, not that the password
+                // was wrong.
                 self.stats.auth_failures += 1;
+                st.history = true;
                 let (n, exceeded) =
                     st.auth_failures
                         .record(aor.unwrap_or(0), now.0, AUTH_FAILURE_WINDOW_SECS);
@@ -794,7 +951,10 @@ impl Engine {
         // scanned: From/To user parts can be legitimate SIP names (`o'brien@`, `select@`),
         // and condemning a whole source for a name is a false positive. The Request-URI is
         // what the softswitch routes and what the classic injection targets.
-        if let Some(pat) = self.noise_filter.injection_in_uri(&[Some(req.request_uri)]) {
+        if let Some(pat) = self
+            .noise_filter
+            .injection_in_uri(&[Some(&req.request_uri)])
+        {
             self.stats.injections += 1;
             return Decision::Injection { pattern: pat };
         }
@@ -804,7 +964,7 @@ impl Engine {
         // to every method: friendly-scanner and Censys both probe with OPTIONS, and this runs
         // before the INVITE gate so those are caught.
         if let Some(id) = self.noise_filter.scanner_id(&[
-            Some(req.request_uri),
+            Some(&req.request_uri),
             req.from.as_deref(),
             req.to.as_deref(),
             req.p_asserted_identity.as_deref(),
@@ -825,24 +985,17 @@ impl Engine {
         // whether it was rejected is decided when the response arrives, in `observe_response`.
         let is_register = req.method == Method::Register;
         let credentialed = req.is_authenticated_attempt();
-        if (is_register || credentialed)
-            && (self.peers.len() < MAX_PEERS || self.peers.contains_key(&peer))
-        {
-            // The dial plan is cloned only when the peer is new. Cloning it for every
-            // credentialed request would allocate once per packet under a brute-force run.
-            let params = self.params.clone();
-            let st = self.peers.entry(peer).or_insert_with(|| PeerState {
-                dial_plan: self.default_plan.clone(),
-                anomaly: SourceAnomaly::new(&params),
-                ..Default::default()
-            });
-
+        let stateful = is_register || credentialed;
+        if stateful {
+            self.admit_peer(peer, now.0);
+        }
+        if let Some(st) = self.peers.get_mut(&peer).filter(|_| stateful) {
             // Registration scanning: an enumerator sprays REGISTERs across many *different*
             // extensions and completes none. Counting distinct target extensions — not raw
             // attempts — is what keeps a legitimate endpoint safe: a phone registers its own
             // one (a device its few) AOR(s) however many times it retransmits, so it never
             // climbs, and a source that has logged in even once is exempt outright.
-            let aor_text = req.to_user().or(req.request_user).unwrap_or("");
+            let aor_text = req.to_user().or(req.request_user()).unwrap_or("");
             let aor_hash = ext_id(aor_text);
             if is_register {
                 let distinct = st.reg_probes.record(aor_hash, now.0, REG_SCAN_WINDOW_SECS);
@@ -892,20 +1045,16 @@ impl Engine {
             return Decision::OutOfScope("behavioural detection off");
         }
 
-        let Some(dialed) = req.request_user else {
+        let Some(dialed) = req.request_user() else {
             return Decision::OutOfScope("INVITE with no dialled number");
         };
 
-        if self.peers.len() >= MAX_PEERS && !self.peers.contains_key(&peer) {
-            self.stats.peers_dropped += 1;
-            return Decision::OutOfScope("peer ceiling reached");
+        if !stateful {
+            self.admit_peer(peer, now.0);
         }
-        let params = self.params.clone();
-        let state = self.peers.entry(peer).or_insert_with(|| PeerState {
-            dial_plan: self.default_plan.clone(),
-            anomaly: SourceAnomaly::new(&params),
-            ..Default::default()
-        });
+        let Some(state) = self.peers.get_mut(&peer) else {
+            return Decision::OutOfScope("peer ceiling reached");
+        };
 
         // The cheapest filter on the hot path: whatever is not international leaves here,
         // without canonicalising and without touching any state.
@@ -1589,7 +1738,7 @@ mod tests {
     fn a_peer_declared_plan_beats_the_default() {
         let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active).with_behavioural();
         let other = Ipv4Addr::new(10, 0, 0, 9);
-        e.declare_dial_plan(other, DialPlan::new(["9011"]));
+        assert!(e.declare_dial_plan(other, DialPlan::new(["9011"])));
 
         // For the peer with its own plan, `00…` is not international.
         assert!(matches!(
@@ -1895,5 +2044,358 @@ mod tests {
             caught,
             "a flood of REGISTERs that never succeed must be stopped"
         );
+    }
+
+    const ATTACKER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 66);
+
+    /// The `i`-th spoofed source of a flood.
+    fn spoofed(i: u32) -> Ipv4Addr {
+        Ipv4Addr::from(0x0b00_0000 + i)
+    }
+
+    #[test]
+    fn a_full_peer_table_does_not_switch_the_rules_off() {
+        // Ten thousand spoofed sources used to leave no room for anyone until a restart. An
+        // enumerator and a password guesser must be judged right after such a flood, and a
+        // week after it.
+        for later in [0, 7 * 86_400] {
+            let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+            for i in 0..MAX_PEERS as u32 {
+                e.observe_packet(spoofed(i), switch(), &register(1, false), t(0));
+            }
+            assert_eq!(e.peer_count(), MAX_PEERS);
+
+            let scan = (0..REG_SCAN_EXTENSIONS as u32).any(|n| {
+                let p = register_ext(n, &format!("40{n}"), false);
+                let (_, d) = e.observe_packet(ATTACKER, switch(), &p, t(later + n));
+                matches!(d, Decision::RegScan { .. })
+            });
+            assert!(scan, "enumeration after {later} s");
+
+            let guess = (0..5).any(|n| {
+                e.observe_packet(peer(), switch(), &register(n, true), t(later + n));
+                let (_, d) = e.observe_packet(switch(), peer(), &response(n, 401), t(later + n));
+                matches!(d, Decision::AuthFailure { .. })
+            });
+            assert!(guess, "password guessing after {later} s");
+            assert!(e.peer_count() <= MAX_PEERS);
+            assert!(e.stats.peers_evicted > 0);
+            assert_eq!(e.stats.peers_dropped, 0);
+        }
+    }
+
+    #[test]
+    fn a_flood_of_one_packet_sources_does_not_displace_an_active_peer() {
+        // A whole table of new sources between one guess and the next: the flood turns the
+        // table over, and the source with a counter running keeps its place.
+        let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+        e.observe_packet(ATTACKER, switch(), &register(100, false), t(0));
+        let mut fired = false;
+        for n in 0..5u32 {
+            e.observe_packet(ATTACKER, switch(), &register(n, true), t(n * 60));
+            let (_, d) = e.observe_packet(switch(), ATTACKER, &response(n, 401), t(n * 60));
+            fired |= matches!(d, Decision::AuthFailure { .. });
+            for i in 0..MAX_PEERS as u32 {
+                let src = spoofed(n * MAX_PEERS as u32 + i);
+                e.observe_packet(src, switch(), &register(1, false), t(n * 60 + 1));
+            }
+        }
+        assert!(e.stats.peers_evicted > 0, "the flood did reach the ceiling");
+        assert!(fired);
+    }
+
+    #[test]
+    fn eviction_takes_the_stale_peer_before_the_fresh_one() {
+        let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+        let stale = MAX_PEERS as u32 / 2;
+        for i in 0..MAX_PEERS as u32 {
+            // The stale half was seen twice, which outlives one window and no more.
+            let at = if i < stale { 0 } else { 3600 };
+            e.observe_packet(spoofed(i), switch(), &register(1, false), t(at));
+            if i < stale {
+                e.observe_packet(spoofed(i), switch(), &register(2, false), t(at));
+            }
+        }
+        e.observe_packet(ATTACKER, switch(), &register(1, false), t(3601));
+        assert!(e.peers.contains_key(&ATTACKER));
+        assert!((stale..MAX_PEERS as u32).all(|i| e.peers.contains_key(&spoofed(i))));
+    }
+
+    #[test]
+    fn a_learned_or_declared_peer_outlives_a_flood_but_learned_ones_cannot_hold_the_table() {
+        let mut e = engine();
+        let declared = Ipv4Addr::new(10, 0, 0, 9);
+        assert!(e.declare_dial_plan(declared, DialPlan::new(["9011"])));
+        e.observe(peer(), &invite("200", "00442039967796"), t(0));
+        for i in 0..2 * MAX_PEERS as u32 {
+            e.observe_packet(spoofed(i), switch(), &register(1, false), t(3600));
+        }
+        assert!(e.peers.contains_key(&peer()), "the baseline survives");
+        assert!(e.peers.contains_key(&declared), "so does configuration");
+
+        // Spoofed international INVITEs fill the table with baselines. A guesser that comes
+        // later is still judged while a flood of new sources continues.
+        for i in 0..MAX_PEERS as u32 {
+            let call = invite("200", "00442039967796");
+            e.observe(spoofed(100_000 + i), &call, t(7200));
+        }
+        e.observe_packet(ATTACKER, switch(), &register(100, false), t(7300));
+        let mut fired = false;
+        for n in 0..5u32 {
+            e.observe_packet(ATTACKER, switch(), &register(n, true), t(7300 + n));
+            let (_, d) = e.observe_packet(switch(), ATTACKER, &response(n, 401), t(7300 + n));
+            fired |= matches!(d, Decision::AuthFailure { .. });
+            for i in 0..PEER_EVICT_BATCH as u32 {
+                let src = spoofed(200_000 + n * 1_000 + i);
+                e.observe_packet(src, switch(), &register(1, false), t(7300 + n));
+            }
+        }
+        assert!(fired);
+        assert!(e.peers.contains_key(&declared));
+    }
+
+    #[test]
+    fn a_restored_peer_is_not_the_first_to_be_evicted() {
+        let mut e = engine();
+        e.observe(peer(), &invite("200", "00442039967796"), t(0));
+        let saved: Vec<_> = e.export_anomaly().collect();
+        let mut e = engine();
+        saved.into_iter().for_each(|r| e.import_anomaly(r));
+        for i in 0..MAX_PEERS as u32 {
+            e.observe_packet(spoofed(i), switch(), &register(1, false), t(60));
+        }
+        assert!(e.stats.peers_evicted > 0);
+        assert!(e.peers.contains_key(&peer()));
+    }
+
+    #[test]
+    fn declared_peers_cannot_take_the_whole_table() {
+        // The limit applies to distinct peers, and declaring one again is always allowed.
+        let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+        for i in 0..MAX_DECLARED_PEERS as u32 {
+            assert!(e.declare_dial_plan(spoofed(i), DialPlan::new(["9011"])));
+        }
+        assert!(!e.declare_dial_plan(ATTACKER, DialPlan::new(["9011"])));
+        assert!(e.declare_dial_plan(spoofed(0), DialPlan::new(["9011"])));
+        assert_eq!(e.peer_count(), MAX_DECLARED_PEERS);
+
+        // Everyone else still gets state, and the ceiling still holds.
+        for i in 0..MAX_PEERS as u32 {
+            e.observe_packet(spoofed(50_000 + i), switch(), &register(1, false), t(0));
+            assert!(e.peer_count() <= MAX_PEERS);
+        }
+        let fired = (0..5).any(|n| {
+            e.observe_packet(ATTACKER, switch(), &register(n, true), t(n));
+            let (_, d) = e.observe_packet(switch(), ATTACKER, &response(n, 401), t(n));
+            matches!(d, Decision::AuthFailure { .. })
+        });
+        assert!(fired);
+        assert!((0..MAX_DECLARED_PEERS as u32).all(|i| e.peers.contains_key(&spoofed(i))));
+    }
+
+    #[test]
+    fn declaring_a_peer_in_a_full_table_makes_room() {
+        let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+        for i in 0..MAX_PEERS as u32 {
+            e.observe_packet(spoofed(i), switch(), &register(1, false), t(0));
+        }
+        assert!(e.declare_dial_plan(ATTACKER, DialPlan::new(["9011"])));
+        assert!(e.peer_count() <= MAX_PEERS);
+        assert!(e.peers.contains_key(&ATTACKER));
+    }
+
+    #[test]
+    fn a_flood_between_a_guess_and_its_answer_does_not_hide_the_answer() {
+        // The source has one request to its name each time, so only the transaction it is
+        // waiting on, and then the rejection it collected, keep it in the table.
+        let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+        let mut next = 0;
+        let mut flood = |e: &mut Engine, at: u32| {
+            for _ in 0..MAX_PEERS as u32 {
+                next += 1;
+                e.observe_packet(spoofed(next), switch(), &register(1, false), t(at));
+            }
+        };
+        flood(&mut e, 0);
+        e.observe_packet(ATTACKER, switch(), &register(1, true), t(1));
+        flood(&mut e, 2);
+        e.observe_packet(switch(), ATTACKER, &response(1, 401), t(2));
+        assert_eq!(e.stats.auth_failures, 1, "the pending request was kept");
+        flood(&mut e, 3);
+        assert_eq!(
+            e.peers[&ATTACKER]
+                .auth_failures
+                .count_within(ext_id("1001"), t(3).0, 600),
+            1,
+            "and so was the rejection"
+        );
+    }
+
+    #[test]
+    fn an_expired_pending_transaction_protects_nobody() {
+        let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+        e.observe_packet(ATTACKER, switch(), &register(1, true), t(0));
+        for i in 0..MAX_PEERS as u32 {
+            let at = t(PENDING_TTL_SECS);
+            e.observe_packet(spoofed(i), switch(), &register(1, false), at);
+        }
+        assert!(e.stats.peers_evicted > 0);
+        assert!(!e.peers.contains_key(&ATTACKER));
+    }
+
+    #[test]
+    fn a_table_full_of_pending_transactions_stays_bounded() {
+        let mut e = Engine::new(DialPlan::new(["00"]), Mode::Active);
+        for i in 0..2 * MAX_PEERS as u32 {
+            e.observe_packet(spoofed(i), switch(), &register(1, true), t(0));
+            assert!(e.peer_count() <= MAX_PEERS);
+        }
+        assert!(e.peers.contains_key(&spoofed(2 * MAX_PEERS as u32 - 1)));
+    }
+
+    #[test]
+    fn a_restored_peer_the_ceiling_refuses_is_counted() {
+        let mut e = engine();
+        e.observe(peer(), &invite("200", "00442039967796"), t(0));
+        let saved = e.export_anomaly().next().unwrap();
+        let mut e = engine();
+        for i in 0..=MAX_PEERS as u32 {
+            e.import_anomaly(PeerAnomalyRecord {
+                peer: spoofed(i),
+                ..saved.clone()
+            });
+        }
+        assert_eq!(e.peer_count(), MAX_PEERS);
+        assert_eq!(e.stats.peers_dropped, 1);
+    }
+
+    #[test]
+    fn alternating_two_extensions_does_not_hide_a_guessing_run() {
+        let mut e = engine();
+        let fired = (0..10u32).position(|n| {
+            let ext = if n % 2 == 0 { "1001" } else { "1002" };
+            e.observe_packet(peer(), switch(), &register_ext(n, ext, true), t(n * 2));
+            let (_, d) = e.observe_packet(switch(), peer(), &response(n, 401), t(n * 2));
+            matches!(d, Decision::AuthFailure { failures: 5 })
+        });
+        assert_eq!(
+            fired,
+            Some(8),
+            "the fifth rejection for the first extension"
+        );
+    }
+
+    #[test]
+    fn two_lines_with_one_wrong_password_are_not_condemned() {
+        // One line keeps failing at a pace the per-AOR rule allows, the other registers.
+        let mut e = engine();
+        for n in 0..40u32 {
+            let at = t(n * 90);
+            let (ext, status) = if n % 2 == 0 {
+                ("1001", 401)
+            } else {
+                ("1002", 200)
+            };
+            let (_, d) = e.observe_packet(peer(), switch(), &register_ext(n, ext, true), at);
+            assert!(matches!(d, Decision::OutOfScope(_)), "{d:?}");
+            let (_, d) = e.observe_packet(switch(), peer(), &response(n, status), at);
+            assert!(matches!(d, Decision::OutOfScope(_)), "{d:?}");
+        }
+    }
+
+    #[test]
+    fn a_tolerated_message_form_is_judged_like_the_plain_one() {
+        // Each of these used to be "not SIP" here, judged by no rule, while many stacks
+        // accept it.
+        let base = String::from_utf8(register(1, true))
+            .unwrap()
+            .replace("CSeq", "User-Agent: sipvicious\r\nX-Junk: Q\r\nCSeq");
+        let junk = base.find("X-Junk: Q").unwrap() + 8;
+        let mut in_header = base.clone().into_bytes();
+        in_header[junk] = 0xff;
+        let mut in_body = base.clone().into_bytes();
+        in_body.push(0xff);
+        for (name, msg) in [
+            ("plain", base.clone().into_bytes()),
+            ("invalid byte in the body", in_body),
+            ("invalid byte in an unrelated header", in_header),
+            ("two spaces", base.replacen(' ', "  ", 1).into_bytes()),
+            ("a tab", base.replacen(' ', "\t", 1).into_bytes()),
+            ("leading CRLF", format!("\r\n{base}").into_bytes()),
+            (
+                "version in lower case",
+                base.replacen("SIP/2.0", "sip/2.0", 1).into_bytes(),
+            ),
+        ] {
+            let mut e = engine();
+            let (_, d) = e.observe_packet(ATTACKER, switch(), &msg, t(0));
+            assert!(matches!(d, Decision::Noise { .. }), "{name}: {d:?}");
+            assert_eq!(e.stats.not_sip, 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_byte_does_not_hide_an_injection_in_the_request_uri() {
+        let mut e = engine();
+        let msg = b"INVITE sip:1\xff'--@pbx SIP/2.0\r\nCall-ID: c\r\nCSeq: 1 INVITE\r\n\r\n";
+        let (_, d) = e.observe_packet(ATTACKER, switch(), msg, t(0));
+        assert!(matches!(d, Decision::Injection { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn a_folded_header_does_not_hide_auth_failures() {
+        // The server copies the folded From (and here the folded Via) back in its 401.
+        let fold = |m: Vec<u8>| {
+            String::from_utf8(m)
+                .unwrap()
+                .replace(";tag=t1", "\r\n ;tag=t1")
+                .replace(";branch", "\r\n\t;branch")
+                .into_bytes()
+        };
+        let mut e = engine();
+        let mut last = Decision::OutOfScope("");
+        for n in 0..5 {
+            e.observe_packet(peer(), switch(), &fold(register(n, true)), t(n));
+            last = e
+                .observe_packet(switch(), peer(), &fold(response(n, 401)), t(n))
+                .1;
+        }
+        assert_eq!(e.stats.auth_failures, 5);
+        assert!(matches!(last, Decision::AuthFailure { failures: 5 }));
+    }
+
+    #[test]
+    fn a_403_to_a_credentialed_register_is_a_failure_only_when_asked() {
+        // By default it is not: a softswitch may answer `403` to a correct credential.
+        let mut e = engine();
+        for n in 0..10 {
+            let d = exchange(&mut e, n, true, 403, n);
+            assert!(!matches!(d, Decision::AuthFailure { .. }), "{d:?}");
+        }
+        assert_eq!(e.stats.auth_failures, 0);
+
+        let mut e = engine();
+        e.set_auth_fail_on_403(true);
+        for n in 0..4 {
+            exchange(&mut e, n, true, 403, n);
+        }
+        let d = exchange(&mut e, 4, true, 403, 5);
+        assert!(matches!(d, Decision::AuthFailure { failures: 5 }), "{d:?}");
+    }
+
+    #[test]
+    fn a_403_elsewhere_is_not_an_auth_failure() {
+        // Without a credential it is a refusal of the source; to an INVITE it is a routing
+        // or permission answer. Even when `403` counts for a credentialed REGISTER.
+        let mut e = engine();
+        e.set_auth_fail_on_403(true);
+        for n in 0..10 {
+            exchange(&mut e, n, false, 403, n);
+        }
+        for n in 100..110 {
+            e.observe_packet(peer(), switch(), &invite_auth(n, "00442039967796"), t(n));
+            e.observe_packet(switch(), peer(), &invite_response(n, 403), t(n));
+        }
+        assert_eq!(e.stats.auth_failures, 0);
     }
 }

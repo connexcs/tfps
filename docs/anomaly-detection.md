@@ -544,10 +544,12 @@ turn a cold source into a warm one.
 
 ### 7.3 The peer ceiling
 
-`MAX_PEERS = 10_000`. When full, a new source is refused (`peers_dropped`) rather than
-growing memory without bound. There is **no eviction by last-seen**, so a spoofed-source
-flood can fill the table and deny behavioural coverage to new legitimate sources until a
-restart. This is a documented limitation, not an accident.
+`MAX_PEERS = 10_000`. When full, the least recently seen sources are evicted (`peers_evicted`)
+to make room. A source with a learned baseline is kept seven days longer than one without, as
+long as such sources are not more than half of the undeclared part of the table. A source with
+a declared dial plan is never evicted, and at most 5,000 are accepted (an `ALARM` at start says
+how many were not). An evicted source that returns starts a fresh baseline, which replaces the
+stored one at the next checkpoint. `peers_dropped` counts restored sources that did not fit.
 
 ---
 
@@ -598,7 +600,7 @@ Userspace counters survive in the checkpoint's `stats` line and are readable by
 
 `invites`, `international`, `domestic`, `unknown_country`, `first_time` (country),
 `range_novel`, `intl_ok`, `intl_fail`, `intl_unroutable` (the `403`/no-such-number share of
-`intl_fail`), `intl_unanswered` (busy / no answer / cancelled, not failures), `blocks`, `would_block`, `peers_dropped`, plus the
+`intl_fail`), `intl_unanswered` (busy / no answer / cancelled, not failures), `blocks`, `would_block`, `peers_dropped`, `peers_evicted`, plus the
 perimeter counters. The prefix first-contact count (`prefix_novel`) is used for
 calibration but is not in the stats line.
 
@@ -689,7 +691,8 @@ tfps --behavioural --active --enforce-behavioural # block now; do not do this on
 - `UNKNOWN COUNTRY`: usually a wrong dial plan, not fraud.
 - `tfps_ctl stats` → `CALIBRATION`: `theta0_prefix`, `theta0_range`, `theta0c`,
   `prior_mean`. Falling novelty rates are normal as the population matures.
-- `peers_dropped` > 0: the source table is full; suspect spoofing or an undersized ceiling.
+- `peers_evicted` > 0: the source table reached its ceiling; suspect spoofing or an undersized
+  ceiling. `peers_dropped` > 0: the store held more sources than fit at start.
 
 ### 11.3 Tuning: what is actually adjustable
 
@@ -737,10 +740,10 @@ implemented).
   unbannable.
 - **Source-IP spoofing.** The peer is the anchor because it is the only identity observable
   without trusting SIP headers, but UDP source addresses can be spoofed. A spoofer can evade
-  a per-source profile and fill the peer table; the perimeter and the completion arm still
-  see the traffic, but the behavioural profile does not accumulate.
-- **The peer ceiling has no eviction.** Spoofed-source floods can deny coverage to new
-  legitimate sources until restart.
+  a per-source profile; the perimeter and the completion arm still see the traffic, but the
+  behavioural profile does not accumulate.
+- **The peer ceiling evicts.** A large enough spoofed-source flood can push out the baseline
+  of a legitimate source, which then warms up again.
 - **The default verdict is report-only.** `--enforce-behavioural` adds a source-level XDP
   block (and the block log); the forged SIP `603` is still missing. The XDP block is subject
   to the source-spoofing caveat above.
