@@ -89,7 +89,8 @@ reads the `http` section only when it starts, so after editing that section (inc
 turn the API off) run `systemctl restart tfps-api`: restarting `tfps` does not restart it.
 It reads blocks from the map the running daemon publishes in `/run/tfps/state.json`, so
 after upgrading from a version without that file, restart `tfps` too. For machine clients,
-set `token_file` (owner-readable only); to listen beyond loopback, set `allow_remote`.
+set `token_file` (owner-readable only); to listen beyond loopback, set `allow_remote`, and
+`token_file` as well if `allow_unban` is on.
 
 **Webhooks** (`"hooks": ["https://…"]`, README "Webhooks") are sent by the same
 `tfps-api.service`, which runs for them even with the API off: set them, then
@@ -170,7 +171,11 @@ Keep or remove the state and configuration as you prefer:
 rm -rf /var/lib/tfps /etc/tfps
 ```
 
-Stopping the service removes the XDP program from the interface, so no block outlives it.
+Stopping the service removes the XDP program from the interface, so no block outlives it. The
+exception is a server set to enforce through another product's map (`drop_map` in the
+configuration): blocks already written there stay in that map, and that product keeps dropping
+them, until each one's expiry (for ever for one with none). Lift them first, while the service
+is still running, with `tfps_ctl unban <ip>...`; `--all` would also lift that product's own.
 
 ## When something is off
 

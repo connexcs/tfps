@@ -50,7 +50,9 @@ struct Args {
     verbose: bool,
     debug_unparsed: bool,
     xdp_obj: PathBuf,
-    shared_map: PathBuf,
+    /// `--drop-map`: another product's pinned drop map to enforce through. `None` uses
+    /// our own program, whatever is pinned.
+    shared_map: Option<PathBuf>,
     iface: Option<String>,
     block_ttl: u64,
     no_enforce: bool,
@@ -99,7 +101,7 @@ impl Default for Args {
             verbose: false,
             debug_unparsed: false,
             xdp_obj: PathBuf::from(xdp::DEFAULT_OBJ),
-            shared_map: PathBuf::from(xdp::SIPVAULT_DROP_MAP),
+            shared_map: None,
             iface: None,
             // One hour. A perimeter block must undo itself, and a scanner that returns is
             // re-blocked on its first packet — the cost of being wrong is one hour.
@@ -144,7 +146,8 @@ USAGE: tfps [options]
       --debug-unparsed     show the start of payloads that failed to parse
       --iface eth0         XDP interface               (default: default route)
       --xdp-obj PATH       our BPF object              (default: /usr/local/lib/tfps/tfps_xdp.o)
-      --drop-map PATH      a drop map already pinned by another product
+      --drop-map PATH      enforce through a drop map another product pinned
+                           (default: our own XDP program)
       --block-ttl N        seconds a block lasts       (default: 3600, 0 = never expires)
       --no-enforce         observe only, do not load XDP
       --no-enforce-one-way report one-way evidence but do not block it
@@ -222,7 +225,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, String> {
             "-v" | "--verbose" => a.verbose = true,
             "--debug-unparsed" => a.debug_unparsed = true,
             "--xdp-obj" => a.xdp_obj = PathBuf::from(next("--xdp-obj")?),
-            "--drop-map" => a.shared_map = PathBuf::from(next("--drop-map")?),
+            "--drop-map" => a.shared_map = Some(PathBuf::from(next("--drop-map")?)),
             "--iface" => a.iface = Some(next("--iface")?),
             "--block-ttl" => {
                 a.block_ttl = next("--block-ttl")?.parse().map_err(|e| format!("{e}"))?;
@@ -318,7 +321,7 @@ fn apply_config(a: &mut Args, c: &config::Config) {
     a.reapply_manual_bans = c.reapply_manual_bans;
     a.hep = c.hep.clone();
     unless_given!("--xdp-obj", xdp_obj, c.xdp_obj.clone());
-    unless_given!("--drop-map", shared_map, c.drop_map.clone());
+    unless_given!("--drop-map", shared_map, c.drop_map.clone().map(Some));
 
     if !a.given.contains("--iface") && c.iface.is_some() {
         a.iface = c.iface.clone();
@@ -611,7 +614,7 @@ fn main() -> ExitCode {
             .or_else(xdp::default_interface)
             .unwrap_or_else(|| "eth0".to_string());
         match xdp::Enforcer::attach(
-            &args.shared_map,
+            args.shared_map.as_deref(),
             &args.xdp_obj,
             &iface,
             &args.ports,
@@ -1897,6 +1900,22 @@ mod tests {
         c.given.insert("--no-enforce-one-way".into());
         apply_config(&mut c, &serde_json::from_str("{}").expect("parses"));
         assert!(c.no_enforce_one_way);
+    }
+
+    /// Another product's drop map is used only when the operator names it.
+    #[test]
+    fn a_shared_drop_map_is_opt_in() {
+        let file: config::Config =
+            serde_json::from_str(r#"{"drop_map": "/sys/fs/bpf/x"}"#).expect("parses");
+        let mut a = Args::default();
+        assert_eq!(a.shared_map, None, "no default path");
+        apply_config(&mut a, &serde_json::from_str("{}").expect("parses"));
+        assert_eq!(a.shared_map, None);
+        apply_config(&mut a, &file);
+        assert_eq!(a.shared_map, Some(PathBuf::from("/sys/fs/bpf/x")));
+        let mut b = args(&["--drop-map", "/sys/fs/bpf/y"]).expect("parses");
+        apply_config(&mut b, &file);
+        assert_eq!(b.shared_map, Some(PathBuf::from("/sys/fs/bpf/y")));
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use aya::maps::{Array, HashMap as BpfHashMap, Map, MapData, MapError, MapType, RingBuf};
-use aya::programs::{Xdp, XdpMode};
+use aya::programs::{loaded_programs, ProgramError, ProgramInfo, Xdp, XdpMode};
 use aya::Ebpf;
 
 use crate::drops::{
@@ -28,15 +28,17 @@ use crate::drops::{
 /// Where the BPF object is looked for when `--xdp-obj` is not given.
 pub const DEFAULT_OBJ: &str = "/usr/local/lib/tfps/tfps_xdp.o";
 
-/// A drop map already pinned by another product, checked before attaching our own program.
+/// Where another product is known to pin its drop map. Never used unless the operator names
+/// it with `--drop-map` / `drop_map`: a pin alone does not prove that any XDP program reads
+/// the map, and blocks written into it outlive this daemon.
 ///
 /// Only **one** XDP program fits per interface, and detaching whatever is already there
 /// would break protection in production.
 ///
-/// Writing into the existing map is the right call for three reasons: there is no hook
-/// conflict, no duplicated enforcement plane — the "half-built machinery" sin that killed
-/// the 2023 TFPS — and the drop still happens at XDP, before the libpcap tap, which is what
-/// keeps sngrep clean.
+/// When that program is in use, writing into its map is the right call for three reasons:
+/// there is no hook conflict, no duplicated enforcement plane — the "half-built machinery"
+/// sin that killed the 2023 TFPS — and the drop still happens at XDP, before the libpcap
+/// tap, which is what keeps sngrep clean.
 pub const SIPVAULT_DROP_MAP: &str = "/sys/fs/bpf/sipvault/drop_ips";
 
 /// Index of `dropped` in the counter array, mirroring `ebpf/tfps_xdp.c`.
@@ -126,8 +128,9 @@ impl Counters {
 }
 
 impl Enforcer {
-    /// Obtains enforcement: uses an already-pinned drop map if there is one, and only
-    /// attaches our own program when there is not.
+    /// Obtains enforcement: writes into another product's pinned drop map if the operator
+    /// named one (`shared_map`), and attaches our own program otherwise. A named map that
+    /// cannot be used is an error, not a reason to attach.
     ///
     /// Failure here is **never silent**: the caller must say so loudly and carry on in
     /// observe-only mode. An anti-fraud system that appears to protect without protecting
@@ -136,24 +139,29 @@ impl Enforcer {
     /// `verbose` makes every reported drop an announcement rather than one per source
     /// per minute; it is the daemon's `-v`.
     pub fn attach(
-        shared_map: &Path,
+        shared_map: Option<&Path>,
         obj: &Path,
         iface: &str,
         ports: &[u16],
         verbose: bool,
     ) -> Result<Self, String> {
-        if shared_map.exists() {
+        if let Some(shared_map) = shared_map {
             match Self::use_shared(shared_map) {
                 Ok(e) => return Ok(e),
+                // Never our own program instead: the operator said another product's
+                // program owns this interface. The caller raises the alarm.
                 Err(err) => {
-                    // Not fatal — it falls back to our own program — but it must be said:
-                    // silence here would hide that enforcement changed hands.
-                    eprintln!(
-                        "warning: shared map {} exists but could not be used: {err}",
+                    return Err(format!(
+                        "the shared map {} (drop_map / --drop-map) could not be used: {err}. \
+                         Start the product that pins it or correct the path, then restart \
+                         tfps; or remove the setting to use tfps's own XDP program",
                         shared_map.display()
-                    );
+                    ))
                 }
             }
+        }
+        if let Some(note) = ignored_pin(Path::new(SIPVAULT_DROP_MAP)) {
+            eprintln!("{note}");
         }
         Self::load(obj, iface, ports, verbose)
     }
@@ -167,6 +175,21 @@ impl Enforcer {
         let (map, id) =
             open_hash(MapData::from_pin(path).map_err(|e| format!("opening pin: {e}"))?)
                 .map_err(|e| format!("map is not a hash<u32,u64>: {e}"))?;
+        match map_reader(id, loaded_programs().map(|p| p.and_then(|p| maps_of(&p)))) {
+            Reader::Found => {}
+            Reader::None => {
+                return Err(
+                    "the pinned map is not used by any loaded XDP program, so nothing would \
+                     drop what is blocked in it"
+                        .into(),
+                )
+            }
+            Reader::Unknown(e) => eprintln!(
+                "WARNING: could not check that a loaded XDP program uses the shared map {}: {e}. \
+                 If none does, nothing is being blocked.",
+                path.display()
+            ),
+        }
         Ok(Self {
             mode: format!("shared map {}", path.display()),
             blocked_by_us: 0,
@@ -593,17 +616,122 @@ impl DropSensor {
     }
 }
 
-/// `CLOCK_MONOTONIC` nanoseconds, to match `bpf_ktime_get_ns()` in the kernel.
+/// Whether a loaded program reads a shared map.
+#[derive(Debug, PartialEq, Eq)]
+enum Reader {
+    Found,
+    None,
+    /// The kernel would not say, and why.
+    Unknown(String),
+}
+
+/// `BPF_PROG_TYPE_XDP`, and `BPF_PROG_TYPE_EXT`: what an XDP program is loaded as when
+/// libxdp's dispatcher runs several on one interface.
+const XDP_PROGRAM_TYPES: [u32; 2] = [6, 28];
+
+/// A loaded program's type and the ids of the maps it uses.
+fn maps_of(p: &ProgramInfo) -> Result<(u32, Vec<u32>), ProgramError> {
+    let kind = p.program_type() as u32;
+    // Every other type is skipped unread: hosts load hundreds of them.
+    let maps = if XDP_PROGRAM_TYPES.contains(&kind) {
+        p.map_ids()?.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok((kind, maps))
+}
+
+/// Looks for an XDP program among `programs` that uses the map with kernel id `map`.
 ///
-/// Read from `/proc/uptime` to avoid needing `unsafe` or `libc` directly — 10 ms precision
-/// is irrelevant for TTLs measured in minutes.
+/// It proves the program is loaded, not that it is attached to the right interface:
+/// the kernel lists only some attachments (a program attached over netlink is not one).
+fn map_reader(
+    map: u32,
+    programs: impl Iterator<Item = Result<(u32, Vec<u32>), ProgramError>>,
+) -> Reader {
+    let mut unknown = None;
+    for p in programs {
+        match p {
+            Ok((kind, maps)) if XDP_PROGRAM_TYPES.contains(&kind) && maps.contains(&map) => {
+                return Reader::Found
+            }
+            Ok(_) => {}
+            // Unloaded between being listed and being read: it uses nothing now.
+            Err(ProgramError::SyscallError(e))
+                if e.io_error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => unknown = Some(e.to_string()),
+        }
+    }
+    unknown.map_or(Reader::None, Reader::Unknown)
+}
+
+/// Which map is the daemon's own when its state file cannot say, from the running
+/// daemons (`pids`), the maps they have open (`held`) and the loaded maps called
+/// `blocked` (`named`): the one in both lists, when exactly one daemon is running.
+///
+/// Otherwise an error that says what is wrong and what to do. A daemon that enforces
+/// through a shared map holds no `blocked` map, so somebody else's never qualifies.
+fn own_map(
+    state: &Path,
+    unknown: &str,
+    pids: &[u32],
+    held: &[u32],
+    named: &[u32],
+) -> Result<u32, String> {
+    if pids.is_empty() {
+        return Err(format!(
+            "no running tfps found, so there is no block map to open ({unknown})"
+        ));
+    }
+    if pids.len() > 1 {
+        // Even with one `blocked` map between them: the other daemon may enforce through
+        // a shared map, and which of the two is meant is not ours to pick.
+        return Err(format!(
+            "several tfps processes are running (pids {pids:?}) and {} does not say which \
+             block map to use. Name a pinned map with --map PATH, or stop all but one tfps \
+             and restart it so that it publishes its state",
+            state.display()
+        ));
+    }
+    let mut ids: Vec<u32> = named.iter().copied().filter(|i| held.contains(i)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let found = match ids[..] {
+        [id] => return Ok(id),
+        [] => "it has no block map of its own open".to_string(),
+        _ => format!("there are several block maps (ids {ids:?})"),
+    };
+    Err(format!(
+        "tfps is running (pid {pids:?}) but {} does not say which block map it uses, and \
+         {found}. Run this as root; if tfps enforces through a shared map, name its pin with \
+         --map PATH; otherwise restart tfps so that it publishes its state",
+        state.display()
+    ))
+}
+
+/// What to say when another product's drop map is pinned at `pin` and was not asked for.
+fn ignored_pin(pin: &Path) -> Option<String> {
+    pin.exists().then(|| {
+        format!(
+            "warning: found another product's drop map at {} and ignored it; to enforce \
+             through it instead of our own XDP program, set \"drop_map\" to that path (or \
+             pass --drop-map)",
+            pin.display()
+        )
+    })
+}
+
+/// `CLOCK_MONOTONIC` nanoseconds: the clock `bpf_ktime_get_ns()` reads in the kernel, which
+/// the XDP program compares every expiry against. `0` means it could not be read.
+///
+/// Not `/proc/uptime`: that is `CLOCK_BOOTTIME`, which also counts time spent suspended, so
+/// on a host that had been suspended every block outlasted its TTL by that much.
 pub fn monotonic_ns() -> u64 {
-    std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().map(str::to_string))
-        .and_then(|s| s.parse::<f64>().ok())
-        .map(|secs| (secs * 1_000_000_000.0) as u64)
-        .unwrap_or(0)
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    match (u64::try_from(t.tv_sec), u64::try_from(t.tv_nsec)) {
+        (Ok(s), Ok(ns)) => s.saturating_mul(1_000_000_000).saturating_add(ns),
+        _ => 0,
+    }
 }
 
 /// The live block map, opened from **outside** the running daemon — what `tfps_ctl`
@@ -611,8 +739,8 @@ pub fn monotonic_ns() -> u64 {
 ///
 /// It has to find a map the daemon deliberately does not pin. Not pinning is what makes
 /// enforcement fail open by construction (`SPEC.md` §2), so the control tool works around
-/// it the other way: the kernel can enumerate its loaded maps, and ours is found by name.
-/// That keeps the safety property and still allows an operator to unban somebody.
+/// it the other way: the kernel can enumerate its loaded maps, and ours is the one called
+/// `blocked` that the running daemon has open. That keeps the safety property and still allows an operator to unban somebody.
 pub struct Blocklist {
     map: BpfHashMap<MapData, u32, u64>,
     /// Key encoding. A third party's pinned map stores the address big-endian; our own
@@ -625,9 +753,17 @@ pub struct Blocklist {
 }
 
 impl Blocklist {
-    /// Opens the map the daemon is actually using: an explicit path, else a third party's
-    /// pin, else our own by name — the same order of preference the daemon itself applies.
+    /// Opens the map the daemon is actually using: an explicit path, else the one a running
+    /// daemon names in its state file, else the `blocked` map a running daemon has open.
+    /// When none of them settles it, an error: no other map is read or edited.
+    ///
+    /// Another product's pin is never picked up because it exists: the daemon uses one only
+    /// when told to, and then its state file says so.
     pub fn open(explicit: Option<&Path>) -> Result<Self, String> {
+        Self::open_usual(explicit, Path::new(crate::state::DEFAULT_PATH))
+    }
+
+    fn open_usual(explicit: Option<&Path>, state: &Path) -> Result<Self, String> {
         if let Some(p) = explicit {
             let map = Self::open_pin(p)?;
             return Ok(Self {
@@ -636,17 +772,10 @@ impl Blocklist {
                 source: format!("pinned map {}", p.display()),
             });
         }
-        let shared = Path::new(SIPVAULT_DROP_MAP);
-        if shared.exists() {
-            if let Ok(map) = Self::open_pin(shared) {
-                return Ok(Self {
-                    map,
-                    big_endian: true,
-                    source: format!("shared map {}", shared.display()),
-                });
-            }
+        match crate::state::read_live(state) {
+            Ok(live) => Self::open_state(live),
+            Err(unknown) => Self::open_own(state, &unknown),
         }
-        Self::open_own()
     }
 
     /// The map the running daemon enforces through, as its state file names it.
@@ -656,7 +785,11 @@ impl Blocklist {
     /// not be read or edited in its place. No file means the daemon is not
     /// running; enforcement it reports as inactive means there is no map.
     pub fn open_from_state(path: &Path) -> Result<Self, String> {
-        match crate::state::read_live(path)?.map {
+        Self::open_state(crate::state::read_live(path)?)
+    }
+
+    fn open_state(state: crate::state::State) -> Result<Self, String> {
+        match state.map {
             crate::state::ActiveMap::Shared { pin, id } => {
                 let map = open_hash_by_id(id)
                     .map_err(|e| format!("the shared map ({}): {e}", pin.display()))?;
@@ -697,14 +830,25 @@ impl Blocklist {
         })
     }
 
-    /// The daemon's own map, found by name.
-    fn open_own() -> Result<Self, String> {
-        let (id, map) = Self::open_by_name("blocked")?;
-        Ok(Self {
-            map,
-            big_endian: false,
-            source: format!("own map id {id}"),
-        })
+    /// The daemon's own map when its state file cannot name it (`unknown` says why).
+    ///
+    /// A map called `blocked` is not proof of anything, so only one that a running
+    /// `tfps` process has open is used: that daemon loaded it, and enforces through
+    /// it. This finds the map of a daemon that could not write its state file, or
+    /// that is too old to write one. Anything less certain is an error, never a guess.
+    fn open_own(state: &Path, unknown: &str) -> Result<Self, String> {
+        let proc = Path::new("/proc");
+        let pids = crate::state::daemon_pids(proc);
+        let held: Vec<u32> = pids
+            .iter()
+            .flat_map(|pid| crate::state::maps_held_by(proc, *pid))
+            .collect();
+        let named: Vec<u32> = aya::maps::loaded_maps()
+            .filter_map(Result::ok)
+            .filter(|i| i.name_as_str() == Some("blocked"))
+            .map(|i| i.id())
+            .collect();
+        Self::open_by_id(own_map(state, unknown, &pids, &held, &named)?)
     }
 
     fn open_pin(p: &Path) -> Result<BpfHashMap<MapData, u32, u64>, String> {
@@ -713,33 +857,6 @@ impl Blocklist {
             .and_then(open_hash)
             .map(|(map, _)| map)
             .map_err(|e| format!("opening {}: {e}", p.display()))
-    }
-
-    /// Finds a loaded map by name. Needs `CAP_BPF`, like everything else that touches the
-    /// enforcement plane.
-    fn open_by_name(name: &str) -> Result<(u32, BpfHashMap<MapData, u32, u64>), String> {
-        let ids: Vec<u32> = aya::maps::loaded_maps()
-            .filter_map(Result::ok)
-            .filter(|i| i.name_as_str() == Some(name))
-            .map(|i| i.id())
-            .collect();
-        match ids.len() {
-            0 => Err(format!(
-                "no loaded eBPF map called `{name}` — is tfps running, and are you root?"
-            )),
-            1 => {
-                let data = MapData::from_id(ids[0])
-                    .map_err(|e| format!("opening map id {}: {e}", ids[0]))?;
-                let m = BpfHashMap::try_from(Map::LruHashMap(data))
-                    .map_err(|e| format!("map id {} is not a hash<u32,u64>: {e}", ids[0]))?;
-                Ok((ids[0], m))
-            }
-            // Ambiguity is reported rather than guessed at: picking the wrong map would
-            // edit somebody else's enforcement.
-            _ => Err(format!(
-                "several loaded maps are called `{name}` (ids {ids:?}); name one with --map-id"
-            )),
-        }
     }
 
     fn key(&self, ip: Ipv4Addr) -> u32 {
@@ -1044,11 +1161,147 @@ mod tests {
     }
 
     #[test]
-    fn monotonic_is_readable_and_nonzero() {
-        // If `/proc/uptime` is missing, the TTL becomes a small absolute value and
-        // everything would expire at once — worth asserting the read works here.
-        let a = monotonic_ns();
-        assert!(a > 0, "could not read /proc/uptime");
+    fn monotonic_is_the_kernels_clock_and_nonzero() {
+        // The XDP program compares against `bpf_ktime_get_ns()`, `CLOCK_MONOTONIC`. A value
+        // from another clock, or one rounded to 10 ms, falls outside these two readings.
+        let clock = || {
+            let t = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+            t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+        };
+        for _ in 0..20 {
+            let before = clock();
+            let ours = monotonic_ns();
+            assert!(ours > 0, "0 means the clock could not be read");
+            assert!(before <= ours && ours <= clock(), "{before} {ours}");
+        }
+    }
+
+    #[test]
+    fn a_shared_pin_nobody_asked_for_is_said_and_ignored() {
+        let pin = std::env::temp_dir().join(format!("tfps-pin-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pin);
+        assert_eq!(ignored_pin(&pin), None, "nothing there, nothing to say");
+        std::fs::write(&pin, "").unwrap();
+        let note = ignored_pin(&pin).expect("said");
+        assert!(
+            note.contains("ignored")
+                && note.contains("drop_map")
+                && note.contains(&pin.display().to_string()),
+            "what was found and how to opt in: {note}"
+        );
+        let _ = std::fs::remove_file(&pin);
+    }
+
+    #[test]
+    fn only_a_map_a_running_daemon_holds_is_taken_for_its_own() {
+        let state = Path::new("/run/tfps/state.json");
+        let find = |pids: &[u32], held: &[u32], named: &[u32]| {
+            own_map(state, "it is stale", pids, held, named)
+        };
+        assert_eq!(find(&[10], &[7, 8, 9], &[8]), Ok(8), "no state file needed");
+        assert_eq!(find(&[10], &[8], &[8, 50]), Ok(8), "50 is somebody else's");
+
+        let e = find(&[], &[], &[50]).expect_err("tfps is stopped, 50 is not its map");
+        assert!(e.contains("no running tfps") && e.contains("stale"), "{e}");
+        // Enforcing through a shared map, with a map of the same name loaded elsewhere.
+        let e = find(&[10], &[7], &[50]).expect_err("never a guess");
+        assert!(
+            e.contains("state.json") && e.contains("--map") && e.contains("restart"),
+            "{e}"
+        );
+        assert!(find(&[10], &[8, 9], &[8, 9]).is_err(), "two block maps");
+        // Two daemons, one of them enforcing through a shared map: a single `blocked`
+        // map between them does not say which daemon is meant.
+        for held in [&[8, 9][..], &[7, 8], &[7]] {
+            let e = find(&[10, 11], held, &[8, 9]).expect_err("two daemons");
+            assert!(e.contains("[10, 11]") && e.contains("--map"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_shared_map_counts_only_when_a_loaded_xdp_program_uses_it() {
+        const XDP: u32 = 6;
+        let failed = |errno: i32| {
+            Err(ProgramError::SyscallError(aya::sys::SyscallError {
+                call: "bpf_prog_get_fd_by_id",
+                io_error: std::io::Error::from_raw_os_error(errno),
+            }))
+        };
+        let find = |programs: Vec<Result<(u32, Vec<u32>), ProgramError>>| {
+            map_reader(42, programs.into_iter())
+        };
+        let (enoent, eperm) = (2, 1);
+        assert_eq!(find(vec![Ok((XDP, vec![41, 42]))]), Reader::Found);
+        assert_eq!(find(vec![Ok((28, vec![42]))]), Reader::Found, "libxdp");
+        assert_eq!(
+            find(vec![failed(eperm), Ok((XDP, vec![42]))]),
+            Reader::Found
+        );
+        assert_eq!(find(vec![]), Reader::None);
+        assert_eq!(
+            find(vec![Ok((XDP, vec![41])), Ok((3, vec![42])), failed(enoent)]),
+            Reader::None,
+            "another map, not an XDP program, or already unloaded"
+        );
+        assert!(
+            matches!(find(vec![failed(eperm)]), Reader::Unknown(_)),
+            "not being allowed to look is not a finding"
+        );
+    }
+
+    /// A configured shared map that will not open leaves enforcement off: our own
+    /// program is not even looked for.
+    #[test]
+    fn a_named_shared_map_never_falls_back_to_our_own_program() {
+        let missing = Path::new("/nonexistent/drop_ips");
+        let e = Enforcer::attach(Some(missing), missing, "lo", &[5999], false)
+            .err()
+            .expect("refused");
+        assert!(
+            e.contains("/nonexistent/drop_ips") && e.contains("drop_map"),
+            "says what to fix: {e}"
+        );
+        assert!(!e.contains("BPF object"), "did not try our own: {e}");
+    }
+
+    /// The control tool edits the map the running daemon says it uses, a shared
+    /// one included, and otherwise only our own.
+    #[test]
+    fn the_usual_lookup_follows_the_running_daemon() {
+        let path = std::env::temp_dir().join(format!("tfps-usual-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let error = || {
+            Blocklist::open_usual(None, &path)
+                .err()
+                .expect("no such map")
+        };
+        assert!(!error().contains("the shared map"), "{}", error());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(
+            error().contains(&path.display().to_string()),
+            "an unreadable state file is named, not passed over: {}",
+            error()
+        );
+        let (pid, pid_start) = crate::state::this_process();
+        let state = crate::state::State {
+            pid,
+            pid_start,
+            started_at: 1,
+            map: crate::state::ActiveMap::Shared {
+                pin: "/sys/fs/bpf/other/drop_ips".into(),
+                id: u32::MAX,
+            },
+            counters: None,
+            mode: None,
+            interface: None,
+        };
+        crate::state::write(&path, &state).unwrap();
+        assert!(
+            error().contains("the shared map (/sys/fs/bpf/other/drop_ips)"),
+            "{}",
+            error()
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

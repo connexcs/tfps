@@ -127,6 +127,8 @@ pub struct Config {
     #[serde(default)]
     pub reapply_manual_bans: bool,
     pub xdp_obj: Option<PathBuf>,
+    /// Another product's pinned drop map to enforce through, instead of our own XDP
+    /// program. Only used when set: a pin that merely exists is ignored.
     pub drop_map: Option<PathBuf>,
     /// The optional JSON-over-HTTP API served by `tfps_ctl serve`. The daemon
     /// itself ignores this section: the API is a separate process.
@@ -339,6 +341,32 @@ pub enum Loaded {
     Broken(String),
 }
 
+/// The warning for a configuration that holds a secret other users can read, or `None`.
+///
+/// A warning and not a refusal: an installed server must keep starting.
+fn exposed_secret(path: &Path, c: &Config) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut held = Vec::new();
+    if c.apiban_key.is_some() {
+        held.push("apiban_key");
+    }
+    if c.hep.as_ref().is_some_and(|h| h.auth_key.is_some()) {
+        held.push("hep.auth_key");
+    }
+    let mode = std::fs::metadata(path).ok()?.permissions().mode();
+    if held.is_empty() || mode & 0o044 == 0 {
+        return None;
+    }
+    Some(format!(
+        "WARNING: {} holds {} and is readable by other users (mode {:04o}). \
+         Fix it with: chmod 600 {}",
+        path.display(),
+        held.join(" and "),
+        mode & 0o7777,
+        path.display()
+    ))
+}
+
 pub fn load(path: &Path) -> Loaded {
     if !path.exists() {
         return Loaded::Absent;
@@ -346,7 +374,14 @@ pub fn load(path: &Path) -> Loaded {
     match std::fs::read_to_string(path) {
         Err(e) => Loaded::Broken(format!("reading {}: {e}", path.display())),
         Ok(txt) => match serde_json::from_str::<Config>(&txt) {
-            Ok(c) => Loaded::File(Box::new(c), path.to_path_buf()),
+            Ok(c) => {
+                if let Some(w) = exposed_secret(path, &c) {
+                    // Once per process: `serve` loads the file again for every listing.
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| eprintln!("{w}"));
+                }
+                Loaded::File(Box::new(c), path.to_path_buf())
+            }
             Err(e) => Loaded::Broken(format!("{}: {e}", path.display())),
         },
     }
@@ -358,6 +393,34 @@ mod tests {
 
     fn parse(s: &str) -> Result<Config, String> {
         serde_json::from_str(s).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_secret_others_can_read_is_warned_about() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!("tfps-config-mode-{}", std::process::id()));
+        let warning = |json: &str, mode: u32| {
+            std::fs::write(&path, json).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(matches!(load(&path), Loaded::File(..)), "still loads");
+            exposed_secret(&path, &parse(json).unwrap())
+        };
+        let apiban = r#"{"apiban_key": "k3y"}"#;
+        for mode in [0o644, 0o640, 0o604] {
+            let w = warning(apiban, mode).expect("warns");
+            assert!(w.starts_with("WARNING") && w.contains("apiban_key"), "{w}");
+            assert!(
+                w.contains(&format!("chmod 600 {}", path.display())),
+                "names the file and the fix: {w}"
+            );
+            assert!(!w.contains("k3y"), "never the secret itself: {w}");
+        }
+        assert_eq!(warning(apiban, 0o600), None);
+        assert!(warning(r#"{"hep": {"auth_key": "k3y"}}"#, 0o644)
+            .expect("warns")
+            .contains("hep.auth_key"));
+        assert_eq!(warning("{}", 0o644), None, "nothing secret in it");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

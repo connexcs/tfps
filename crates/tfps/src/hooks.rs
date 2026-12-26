@@ -424,6 +424,19 @@ impl Sender {
     }
 }
 
+/// The scheme and host of a webhook URL, for the journal. The path, query and
+/// userinfo are left out: they are where the receiver's secret is.
+fn endpoint(url: &str) -> String {
+    match url.parse::<ureq::http::Uri>() {
+        Ok(u) => format!(
+            "{}://{}",
+            u.scheme_str().unwrap_or("?"),
+            u.host().unwrap_or("?")
+        ),
+        Err(_) => "unreadable URL".into(),
+    }
+}
+
 /// One URL's worker: POST each event, retrying with backoff, then give up on it.
 fn deliver(index: usize, url: &str, rx: &Receiver<Arc<Vec<u8>>>, retry: &Retry, stats: &Stats) {
     let agent = crate::apiban::hook_agent(retry.timeout);
@@ -441,6 +454,8 @@ fn deliver(index: usize, url: &str, rx: &Receiver<Arc<Vec<u8>>>, retry: &Retry, 
                     break;
                 }
                 Ok(r) => format!("status {}", r.status().as_u16()),
+                // The one error that quotes the URL itself.
+                Err(ureq::Error::BadUri(_)) => "bad URL".into(),
                 Err(e) => e.to_string(),
             };
             match retry.backoff.get(attempt) {
@@ -452,7 +467,8 @@ fn deliver(index: usize, url: &str, rx: &Receiver<Arc<Vec<u8>>>, retry: &Retry, 
                     stats.add(index, FAILED);
                     stats.pending.fetch_sub(1, Ordering::SeqCst);
                     eprintln!(
-                        "tfps_ctl serve: webhook {index} ({url}) failed after {} attempts: {error}; event dropped",
+                        "tfps_ctl serve: webhook {index} ({}) failed after {} attempts: {error}; event dropped",
+                        endpoint(url),
                         attempt + 1
                     );
                     break;
@@ -671,6 +687,7 @@ mod tests {
             source: "panel".into(),
             reason: Some("customer asked".into()),
             expires: None,
+            http_peer: None,
         }
     }
 
@@ -1114,6 +1131,55 @@ mod tests {
         s.send(&event());
         wait_for(&stats, 0, "failed", 1);
         assert_eq!(rx.try_iter().count(), 3, "one attempt and two retries");
+    }
+
+    /// Events go to the URL the operator wrote, never to one its answer names.
+    #[test]
+    fn a_redirect_is_a_failure_and_is_not_followed() {
+        let (elsewhere, followed) = receiver(200, Duration::ZERO);
+        for status in ["302", "307"] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/hook", l.local_addr().unwrap());
+            let to = elsewhere.clone();
+            std::thread::spawn(move || {
+                for mut s in l.incoming().flatten() {
+                    let mut seen = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    // The event is one JSON object: read up to its end.
+                    while !seen.ends_with(b"}") {
+                        match s.read(&mut chunk) {
+                            Ok(n) if n > 0 => seen.extend_from_slice(&chunk[..n]),
+                            _ => break,
+                        }
+                    }
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 {status} X\r\nLocation: {to}\r\nContent-Length: 0\r\n\
+                         Connection: close\r\n\r\n"
+                    );
+                }
+            });
+            let stats = Arc::new(Stats::new(1));
+            let s = Sender::start(&[url], &quick(), 10, Arc::clone(&stats));
+            s.send(&event());
+            wait_for(&stats, 0, "failed", 1);
+        }
+        assert_eq!(followed.try_iter().count(), 0, "the target was never asked");
+    }
+
+    #[test]
+    fn the_journal_names_a_webhook_without_its_secret() {
+        for url in [
+            "https://user:s3cret@panel.example.com:8443/hooks/s3cret?key=s3cret",
+            "https://panel.example.com/s3cret",
+        ] {
+            assert_eq!(endpoint(url), "https://panel.example.com");
+        }
+        assert_eq!(
+            endpoint("http://[2001:db8::1]:80/x"),
+            "http://[2001:db8::1]"
+        );
+        assert!(!endpoint("ht tp://s3cret").contains("s3cret"));
     }
 
     /// A URL that never answers holds only its own worker: the other URL gets

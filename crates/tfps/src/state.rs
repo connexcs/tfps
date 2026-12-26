@@ -105,6 +105,39 @@ fn process_start(pid: u32) -> Option<u64> {
     after_comm.split_whitespace().nth(22 - 3)?.parse().ok()
 }
 
+/// The running daemons, by process name, whatever their state files say. Under
+/// `proc`, which is `/proc` outside tests.
+///
+/// For when the state file cannot answer: a daemon keeps enforcing when it could
+/// not write one, and one from before the file existed never does.
+pub fn daemon_pids(proc: &Path) -> Vec<u32> {
+    std::fs::read_dir(proc)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            std::fs::read_to_string(proc.join(format!("{pid}/comm")))
+                .is_ok_and(|name| name.trim_end() == "tfps")
+        })
+        .collect()
+}
+
+/// The kernel ids of the BPF maps process `pid` has open. Empty when it has none,
+/// or when this user may not look.
+pub fn maps_held_by(proc: &Path, pid: u32) -> Vec<u32> {
+    std::fs::read_dir(proc.join(format!("{pid}/fdinfo")))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|info| {
+            info.lines()
+                .find_map(|l| l.strip_prefix("map_id:")?.trim().parse().ok())
+        })
+        .collect()
+}
+
 /// Reads the daemon's state file as written, without checking that its daemon
 /// is still running. A missing file is reported as the daemon not running.
 pub fn read(path: &Path) -> Result<State, String> {
@@ -165,6 +198,31 @@ mod tests {
             "the temporary file is renamed away"
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_daemon_and_its_maps_are_found_without_a_state_file() {
+        let proc = scratch("proc").with_file_name("proc");
+        for (pid, comm, fds) in [
+            (
+                "10",
+                "tfps",
+                vec!["pos:\t0\n", "map_type:\t9\nmap_id:\t42\n"],
+            ),
+            ("11", "tfps_ctl", vec!["map_id:\t43\n"]),
+            ("self", "tfps", vec!["map_id:\t44\n"]),
+        ] {
+            let dir = proc.join(pid).join("fdinfo");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(proc.join(pid).join("comm"), format!("{comm}\n")).unwrap();
+            for (i, text) in fds.iter().enumerate() {
+                std::fs::write(dir.join(i.to_string()), text).unwrap();
+            }
+        }
+        assert_eq!(daemon_pids(&proc), [10], "tfps_ctl is not the daemon");
+        assert_eq!(maps_held_by(&proc, 10), [42]);
+        assert!(maps_held_by(&proc, 12).is_empty());
+        let _ = std::fs::remove_dir_all(proc.parent().unwrap());
     }
 
     #[test]

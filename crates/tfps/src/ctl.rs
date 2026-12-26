@@ -13,7 +13,7 @@
 //! are read from, and lifted in, the kernel map; reasons and learned state come
 //! from SQLite and the manual-action record beside it.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -443,6 +443,8 @@ pub enum UnbanTarget<'a> {
 /// `--reason` (`manual_log::check_source` / `check_reason`), here and not only
 /// in the CLI's parser, because they are written to the manual-action record
 /// and a caller other than the command line reaches this function directly.
+/// `http_peer` is recorded beside them: where an HTTP request came from, `None`
+/// for the command line.
 ///
 /// `Err` means nothing was touched: bad input, or a map that will not open.
 /// A kernel failure part-way through is not an `Err`: it is
@@ -453,6 +455,7 @@ pub fn unban_docs(
     target: UnbanTarget<'_>,
     source: Option<&str>,
     reason: Option<&str>,
+    http_peer: Option<IpAddr>,
 ) -> Result<UnbanOutcome, String> {
     if let Some(s) = source {
         crate::manual_log::check_source(s)?;
@@ -473,7 +476,10 @@ pub fn unban_docs(
         None => b.entries()?.into_iter().map(|(ip, _)| ip).collect(),
     };
     let (removed, failed) = remove_each(&ips, |ip| b.remove(ip));
-    record_manual(ctx, &manual_unbans(&removed, source, reason, now()));
+    record_manual(
+        ctx,
+        &manual_unbans(&removed, source, reason, http_peer, now()),
+    );
     let docs = removed
         .iter()
         .map(|(ip, was_removed)| {
@@ -534,7 +540,7 @@ fn remove_each(
 /// without them has exactly the blindness the command was written to prevent.
 ///
 /// `map` is `Blocklist::source` — which of the three planes was opened: an
-/// explicit pin, a third party's shared pin, or the daemon's own map by name.
+/// explicit pin, the shared pin the daemon was told to use, or the daemon's own map.
 /// The human path prints it as `enforcement :`; a program needs it to tell the
 /// daemon's own enforcement from somebody else's map, and it is free at the
 /// call site.
@@ -969,6 +975,7 @@ pub fn manual_unbans(
     removed: &[(Ipv4Addr, bool)],
     source: Option<&str>,
     reason: Option<&str>,
+    http_peer: Option<IpAddr>,
     now_wall: u32,
 ) -> Vec<crate::manual_log::ManualAction> {
     removed
@@ -978,9 +985,10 @@ pub fn manual_unbans(
             ts: now_wall,
             verb: crate::manual_log::ManualVerb::Unban,
             ip: *ip,
-            source: source.unwrap_or("operator").to_string(),
+            source: source.unwrap_or(crate::manual_log::CLI_SOURCE).to_string(),
             reason: reason.map(str::to_string),
             expires: None,
+            http_peer,
         })
         .collect()
 }
@@ -1248,8 +1256,8 @@ mod tests {
         );
     }
 
-    /// `Blocklist::open` prefers an explicit pin, then a third party's shared
-    /// pin, then our own map by name, and records which in `b.source` "for the
+    /// `Blocklist::open` prefers an explicit pin, then the map the running daemon
+    /// names (its own or a shared one), then the map that daemon holds open, and records which in `b.source` "for the
     /// operator to see which plane they are editing" (its own words). The human
     /// path prints that string; without it in the document, a program cannot
     /// tell the daemon's own map from a third party's pinned one, which is the
@@ -1849,16 +1857,21 @@ mod tests {
             source: source.to_string(),
             reason: reason.map(str::to_string),
             expires: None,
+            http_peer: None,
         }
     }
 
     #[test]
     fn only_addresses_actually_removed_are_recorded_as_unbanned() {
         let removed = vec![(ip(1), true), (ip(2), false)];
-        let recs = manual_unbans(&removed, Some("sipnab"), None, 2_000);
+        let recs = manual_unbans(&removed, Some("sipnab"), None, None, 2_000);
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].ip, ip(1));
         assert_eq!(recs[0].verb, crate::manual_log::ManualVerb::Unban);
+        assert_eq!(recs[0].http_peer, None);
+        let peer = "192.0.2.9".parse().unwrap();
+        let recs = manual_unbans(&removed, Some("panel"), None, Some(peer), 2_000);
+        assert_eq!(recs[0].http_peer, Some(peer), "where the request came from");
     }
 
     /// The latest action per address, as `latest_for` answers it.
@@ -2256,8 +2269,8 @@ mod tests {
     #[test]
     fn unban_docs_parses_every_address_before_touching_the_map() {
         let raw = ["203.0.113.1".to_string(), "203.0.113.x".to_string()];
-        let e =
-            unban_docs(&nowhere(), UnbanTarget::Addresses(&raw), None, None).expect_err("refused");
+        let e = unban_docs(&nowhere(), UnbanTarget::Addresses(&raw), None, None, None)
+            .expect_err("refused");
         assert!(e.starts_with("203.0.113.x: "), "{e}");
     }
 
@@ -2268,8 +2281,14 @@ mod tests {
     fn unban_docs_refuses_a_bad_source_or_reason_before_touching_the_map() {
         let raw = ["203.0.113.1".to_string()];
         let unban = |source, reason| {
-            unban_docs(&nowhere(), UnbanTarget::Addresses(&raw), source, reason)
-                .expect_err("refused")
+            unban_docs(
+                &nowhere(),
+                UnbanTarget::Addresses(&raw),
+                source,
+                reason,
+                None,
+            )
+            .expect_err("refused")
         };
         assert!(unban(Some("has space"), None).starts_with("--source "));
         assert!(unban(Some(""), None).starts_with("--source "));
@@ -2283,8 +2302,8 @@ mod tests {
 
     #[test]
     fn unban_docs_wants_an_address_or_all() {
-        let e =
-            unban_docs(&nowhere(), UnbanTarget::Addresses(&[]), None, None).expect_err("refused");
+        let e = unban_docs(&nowhere(), UnbanTarget::Addresses(&[]), None, None, None)
+            .expect_err("refused");
         assert_eq!(e, "give at least one address, or --all");
     }
 
