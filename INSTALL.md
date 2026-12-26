@@ -92,6 +92,8 @@ Remove the drop-in to enforce.
 
 Configuration lives in `/etc/tfps/config.json`; every field is optional and the README's
 "Configuration" section describes each one. Restart after editing: `systemctl restart tfps`.
+A file that cannot be parsed (a trailing comma, a misspelt key) stops the daemon from starting,
+so check `systemctl status tfps` after the restart: nothing is blocked until it is fixed.
 
 The **optional JSON API** (blocks and their reasons over HTTP, plus Prometheus metrics) is
 installed as `tfps-api.service` but not enabled. Set `"http": {"enabled": true}` in the
@@ -219,6 +221,10 @@ is still running, with `tfps_ctl unban <ip>...`; `--all` would also lift that pr
 - **enforcement INACTIVE in the startup report** — the daemon is running and observing but
   could not attach XDP. On some kernels `CAP_SYS_ADMIN` is required to load BPF; the unit
   grants it and says why. Check `journalctl -u tfps -b` for the exact error.
+- **the service restarts every few seconds with `invalid configuration, not starting`**: the
+  line in `journalctl -u tfps` names the file, the line and the column. Fix it and the next
+  restart succeeds. Earlier versions started with the defaults instead, without your
+  `ignoreip`.
 - **`only N MB of memory is available`** — a source build was asked for (a checkout without
   binaries, or `TFPS_ALLOW_SOURCE=1`) and there is not enough memory for it. Build on
   another machine and use `TFPS_TARBALL`, or set `TFPS_FORCE_BUILD=1` if you accept the risk
