@@ -1424,13 +1424,9 @@ fn main() -> ExitCode {
                 }
                 // Whoever's map it is, a full one loses our blocks.
                 if let Some(capacity) = e.capacity() {
-                    // Counted in detail only when there could be enough of them.
-                    let live = match e.blocked_count() {
-                        n if n >= block_audit::alarm_at(capacity) => e.live_blocks(),
-                        n => n,
-                    };
+                    let load = e.capacity_load(block_audit::alarm_at(capacity));
                     if let Some(alarm) =
-                        block_audit::capacity_alarm(live, capacity, &mut capacity_alarmed)
+                        block_audit::capacity_alarm(load, capacity, &mut capacity_alarmed)
                     {
                         eprintln!("{alarm}");
                     }

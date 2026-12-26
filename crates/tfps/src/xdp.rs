@@ -424,6 +424,23 @@ impl Enforcer {
         }
     }
 
+    /// How full the block map is, for the capacity alarm; `alarm_at` is the count from
+    /// which the answer matters.
+    ///
+    /// Our own map is an LRU: an expired entry is deleted when its source sends again and
+    /// is otherwise the least recently used, so it is the first to be evicted and takes no
+    /// room from a live block. There only the entries still in force count. A shared map
+    /// may be a plain hash, where every entry holds a slot until its owner removes it, and
+    /// its values are its owner's to interpret: there every entry counts.
+    pub fn capacity_load(&self, alarm_at: usize) -> usize {
+        let held = self.blocked_count();
+        if held < alarm_at || self.shared.is_some() {
+            held
+        } else {
+            self.live_blocks()
+        }
+    }
+
     /// How many entries the block map can hold, as the kernel reports it: a shared map is
     /// the size its owner chose.
     pub fn capacity(&self) -> Option<usize> {
