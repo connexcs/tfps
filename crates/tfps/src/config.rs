@@ -161,7 +161,9 @@ pub enum HepTransport {
 ///
 /// **Off unless `enabled` is true.** Anyone who can send to the listener can get
 /// an address blocked, so it listens on loopback by default, drops senders not
-/// in `allow_from`, and can require a shared secret (`auth_key`).
+/// in `allow_from`, and can require a shared secret (`auth_key`). The secret is
+/// required whenever `listen` or any `allow_from` entry is not a loopback address:
+/// without it the listener does not start. See [`HepConfig::problem`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HepConfig {
@@ -177,7 +179,8 @@ pub struct HepConfig {
     /// seen on the wire.
     #[serde(default = "default_hep_transports")]
     pub transports: Vec<HepTransport>,
-    /// A shared secret every packet must carry (HEP chunk 14). Default: none.
+    /// A shared secret every packet must carry (HEP chunk 14), in clear. Default:
+    /// none, which is accepted only when everything above is loopback.
     pub auth_key: Option<String>,
 }
 
@@ -197,11 +200,29 @@ impl HepConfig {
     /// A setting that would make the listener less safe than it says it is, or
     /// `None`. An empty `auth_key` would be announced as "required" while any
     /// packet with an empty chunk 14 passes it, so it is refused, not ignored.
+    ///
+    /// Without a key, `allow_from` is the only check, and it reads a UDP source
+    /// address, which the network can forge unless it is loopback. So a keyless
+    /// listener must be loopback on both sides.
     pub fn problem(&self) -> Option<String> {
-        self.auth_key
-            .as_deref()
-            .is_some_and(str::is_empty)
-            .then(|| "`hep.auth_key` is empty; remove it, or set a real secret".to_string())
+        match self.auth_key.as_deref() {
+            Some("") => {
+                return Some("`hep.auth_key` is empty; remove it, or set a real secret".to_string())
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        let remote = if !self.listen.ip().is_loopback() {
+            format!("`hep.listen` is {}", self.listen)
+        } else {
+            let sender = self.allow_from.iter().find(|ip| !ip.is_loopback())?;
+            format!("`hep.allow_from` has {sender}")
+        };
+        Some(format!(
+            "{remote}, which is not loopback, and `hep.auth_key` is not set, so a forged packet \
+             could get any address blocked; set `hep.auth_key` to a secret the sender also \
+             sends, or use only loopback addresses in `hep.listen` and `hep.allow_from`"
+        ))
     }
 }
 
@@ -545,6 +566,29 @@ mod tests {
         assert!(with("\"\"").problem().is_some(), "empty");
         assert!(with("\"s3cret\"").problem().is_none());
         assert!(with("null").problem().is_none(), "absent is not a problem");
+    }
+
+    #[test]
+    fn hep_beyond_loopback_needs_a_key() {
+        let hep = |listen: &str, allow_from: &[&str], key: Option<&str>| HepConfig {
+            enabled: true,
+            listen: listen.parse().unwrap(),
+            allow_from: allow_from.iter().map(|a| a.parse().unwrap()).collect(),
+            auth_key: key.map(str::to_string),
+            ..HepConfig::default()
+        };
+        for (listen, allow_from, names) in [
+            ("10.0.0.2:9061", &["127.0.0.1"][..], "10.0.0.2:9061"),
+            ("0.0.0.0:9061", &["127.0.0.1"], "0.0.0.0:9061"),
+            ("127.0.0.1:9061", &["127.0.0.1", "10.0.0.3"], "10.0.0.3"),
+        ] {
+            let p = hep(listen, allow_from, None).problem().expect(names);
+            assert!(p.contains(names) && p.contains("set `hep.auth_key`"), "{p}");
+            assert_eq!(hep(listen, allow_from, Some("s3cret")).problem(), None);
+        }
+        // Loopback on both sides needs none: OpenSIPS on this host may not send one.
+        let local = hep("127.0.0.1:9061", &["127.0.0.1", "127.0.0.2"], None);
+        assert_eq!(local.problem(), None);
     }
 
     #[test]

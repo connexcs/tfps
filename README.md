@@ -853,16 +853,31 @@ route {
 
 ### Security model
 
-HEP is unauthenticated: whoever can send to the listener can get an address blocked. So:
+Whoever can send HEP that the listener accepts can get an address blocked, or have one counted
+as a registered peer (which exempts it from the APIBAN feed). So:
 
-- it is **off** by default and listens on **loopback** by default; a non-loopback `listen`
-  is a startup `WARNING`;
+- it is **off** by default and listens on **loopback** by default;
+- **beyond loopback, `auth_key` is required.** If `listen` or any `allow_from` entry is not a
+  loopback address and `auth_key` is not set, the listener does not start: an `ALARM` says what
+  to set, SIP over TLS / WSS is not inspected, and the rest of the daemon runs on. A UDP source
+  address can be forged, so `allow_from` alone is not enough;
 - packets from a sender not in `allow_from` are dropped and counted;
 - `auth_key` makes every packet carry that shared secret (HEP chunk 14); an empty one is
   refused and the listener does not start;
 - `ignoreip` and the host's own addresses shield HEP verdicts exactly as they shield wire
   verdicts. **An upstream proxy or load balancer must be in `ignoreip`.** (A registered peer
   is not shielded from the perimeter's own evidence, on the wire or over HEP; see "Status".)
+
+**On loopback without a key, every local user and process is trusted.** The network cannot
+forge a loopback sender, but anything running on the host can send to the listener, whatever its
+privileges, and get an address blocked. Set `auth_key` wherever the sender supports it; without
+it, run such a listener only on a host whose users and services you trust.
+
+**`auth_key` is a shared password, sent in clear in every packet.** It stops a sender that
+cannot see the traffic. It does not stop one that can: whoever captures one packet has the key,
+and packets are not protected against replay beyond the timestamp check below. Across a network,
+carry HEP over a trusted or encrypted path (a private VLAN, a VPN). The listener
+does not accept the signed tokens that `--hep-auth-mode hmac` sends.
 
 **Transports.** By default only messages that arrived over **TCP** (which covers TLS, WS and
 WSS) are judged. OpenSIPS's `tracer` marks TLS with IP protocol 22 and WS / WSS with 50 in the
@@ -872,15 +887,14 @@ capture cannot see that UDP.
 
 **One-way evidence.** A TCP source address cannot be forged: the handshake completed. So
 `--no-enforce-one-way`, which exists because UDP sources can be, does not downgrade evidence
-that arrived over HEP with TCP transport — **when the HEP packet itself can be believed**: it
-came from a loopback address, which the network cannot forge, or it carried the configured
-`auth_key`. The transport is the sender's claim; from a non-loopback sender with no key, the
-claim proves nothing, and such evidence is treated like UDP. `--no-enforce-one-way` still
-applies to wire UDP and to HEP over UDP.
+that arrived over HEP with TCP transport. The transport is the sender's claim, and it is
+believed because every accepted sender is on loopback or carried the `auth_key`.
+`--no-enforce-one-way` still applies to wire UDP and to HEP over UDP.
 
-**Time.** Verdicts use the local receive time. A message whose HEP timestamp is more than
-5 seconds old is skipped as `stale`, so a replayed backlog cannot block for behaviour that is
-over.
+**Time.** Verdicts use the local receive time. Every message must carry its HEP timestamp
+(chunk 9, which OpenSIPS sends); one with none, or with one more than 5 seconds in the past
+**or the future**, is skipped as `stale`, so a replayed backlog cannot block for behaviour that
+is over. A sender on another host needs its clock synchronised (NTP).
 
 ### Counters and alarms
 
@@ -897,7 +911,7 @@ The periodic report has a `HEP:` line, and `tfps_ctl stats`, its `--json` form a
 | `hep_skipped_udp` / `hep_skipped_tcp` | a transport not in `transports` |
 | `hep_skipped_ipv6` | IPv6 (detection and enforcement are IPv4 only) |
 | `hep_skipped_proto` | not SIP (RTCP, logs, …), a compressed payload, or another transport |
-| `hep_stale` | captured more than 5 seconds before it arrived |
+| `hep_stale` | no timestamp, or one more than 5 seconds from the time it arrived, either way |
 | `hep_dropped` | the queue to the packet loop (4,096 messages or 16 MiB) was full |
 
 **Silence is an alarm, port by port.** With HEP on, if no message for a SIP port arrives for
